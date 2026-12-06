@@ -1298,17 +1298,27 @@ fn hit_test_ellipse(e: &EllipseElement, pt: Vec2, tol: f32) -> bool {
     dist <= tol + e.stroke.width * 0.5
 }
 
+fn approx_char_width_factor(ch: char) -> f32 {
+    match ch {
+        'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.25,
+        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | ' ' => 0.34,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' => 0.72,
+        c if c.is_uppercase() => 0.58,
+        _ => 0.48,
+    }
+}
+
 fn text_bounding_box(t: &TextElement) -> Rect {
     let mut lines = 0usize;
-    let mut max_chars = 0usize;
+    let mut max_width_units = 0.0_f32;
     for line in t.text.split('\n') {
         lines += 1;
-        max_chars = max_chars.max(line.chars().count());
+        let line_units: f32 = line.chars().map(approx_char_width_factor).sum();
+        max_width_units = max_width_units.max(line_units);
     }
     let lines = lines.max(1) as f32;
-    let max_chars = max_chars.max(1) as f32;
-    let w = max_chars * t.font_size * 0.58;
-    let h = lines * t.font_size * 1.25;
+    let w = max_width_units.max(0.5) * t.font_size;
+    let h = lines * t.font_size * 1.22;
     let pad = t.padding.max(0.0);
     Rect::from_points(t.pos - Vec2::new(pad, pad), t.pos + Vec2::new(w + pad, h + pad))
 }

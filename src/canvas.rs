@@ -453,10 +453,26 @@ pub fn show_canvas(
     if let Some(sel_id) = state.selected_id {
         if let Some(el) = scene.find_element(sel_id) {
             if el.visible {
-                let bbox = el.bounding_box();
-                let smin = state.viewport.world_to_screen(bbox.min, canvas_rect);
-                let smax = state.viewport.world_to_screen(bbox.max, canvas_rect);
-                let sel_rect = egui::Rect::from_min_max(smin, smax);
+                let sel_rect = if let ElementKind::Text(t) = &el.kind {
+                    let pos = state.viewport.world_to_screen(t.pos, canvas_rect);
+                    let px_size = (t.font_size * state.viewport.zoom).clamp(4.0, 240.0);
+                    let galley = scene_painter.layout_no_wrap(
+                        if t.text.is_empty() {
+                            " ".to_string()
+                        } else {
+                            t.text.clone()
+                        },
+                        FontId::proportional(px_size),
+                        Color32::WHITE,
+                    );
+                    let pad = t.padding.max(0.0) * state.viewport.zoom;
+                    egui::Rect::from_min_size(pos, galley.size()).expand(pad)
+                } else {
+                    let bbox = el.bounding_box();
+                    let smin = state.viewport.world_to_screen(bbox.min, canvas_rect);
+                    let smax = state.viewport.world_to_screen(bbox.max, canvas_rect);
+                    egui::Rect::from_min_max(smin, smax)
+                };
                 draw_dashed_rect_outline(
                     &scene_painter,
                     sel_rect,
