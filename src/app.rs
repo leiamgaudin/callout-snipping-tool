@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use egui::{Color32, ColorImage, Key, Modifiers, Pos2, Rounding, Stroke, TextureHandle, TextureOptions, ViewportCommand};
-
-use crate::canvas::{
-    from_color32, show_canvas, to_color32, CanvasState, Tool, ToolDefaults,
+use egui::{
+    Color32, ColorImage, Key, Modifiers, Pos2, Rounding, Stroke, TextureHandle, TextureOptions,
+    ViewportCommand,
 };
+
+use crate::canvas::{from_color32, show_canvas, to_color32, CanvasState, Tool, ToolDefaults};
 use crate::export::{
     calculate_auto_scale, copy_scene_to_clipboard, default_save_dir, save_scene_png, ExportConfig,
 };
@@ -13,7 +15,14 @@ use crate::model::{
     ArrowHeadStyle, Color, DimensionMode, ElementKind, LineStyle, Scene, SnipImageElement,
     StrokeStyle, Vec2,
 };
+use crate::project::{load_canvas_file, save_canvas_file};
 use crate::snip::{capture_virtual_screen, crop_rgba, CapturedScreen};
+
+#[derive(Clone, Copy, Debug)]
+enum LayerDndPayload {
+    Layer(u64),
+    Element(u64),
+}
 
 struct SnipOverlayState {
     screen: CapturedScreen,
@@ -22,113 +31,270 @@ struct SnipOverlayState {
     drag_current: Option<Pos2>,
 }
 
-/// Top-level eframe application state for the Callout Snipping Tool.
-pub struct CalloutApp {
+enum SnipMode {
+    Idle,
+    Pending { capture_at: Instant },
+    Overlay(SnipOverlayState),
+}
+
+struct CanvasTab {
+    id: u64,
+    title: String,
+    file_path: Option<PathBuf>,
+    dirty: bool,
     scene: Scene,
+    canvas: CanvasState,
     undo_stack: Vec<Scene>,
     redo_stack: Vec<Scene>,
-    canvas_state: CanvasState,
+    export_config: ExportConfig,
+}
+
+impl CanvasTab {
+    fn new(id: u64, title: impl Into<String>) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            file_path: None,
+            dirty: false,
+            scene: Scene::new(),
+            canvas: CanvasState::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            export_config: ExportConfig::default(),
+        }
+    }
+
+    fn is_blank_clean(&self) -> bool {
+        !self.dirty
+            && self.file_path.is_none()
+            && self.scene.layers.len() == 1
+            && self.scene.layers[0].elements.is_empty()
+    }
+
+    fn push_undo(&mut self, snapshot: &Scene) {
+        self.undo_stack.push(snapshot.clone());
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.dirty = true;
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.scene.clone());
+        self.scene = prev;
+        if let Some(sel) = self.canvas.selected_id {
+            if self.scene.find_element(sel).is_none() {
+                self.canvas.selected_id = None;
+            }
+        }
+        self.canvas.prune_textures(&self.scene);
+        self.dirty = true;
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.scene.clone());
+        self.scene = next;
+        if let Some(sel) = self.canvas.selected_id {
+            if self.scene.find_element(sel).is_none() {
+                self.canvas.selected_id = None;
+            }
+        }
+        self.canvas.prune_textures(&self.scene);
+        self.dirty = true;
+        true
+    }
+}
+
+/// Top-level eframe application state for the Callout Snipping Tool.
+pub struct CalloutApp {
+    tabs: Vec<CanvasTab>,
+    active_tab: usize,
+    next_tab_id: u64,
     active_tool: Tool,
     tool_defaults: ToolDefaults,
-    export_config: ExportConfig,
     save_dir: PathBuf,
     status_message: String,
     renaming_layer_id: Option<u64>,
     rename_buffer: String,
-    snip_overlay: Option<SnipOverlayState>,
+    snip_mode: SnipMode,
 }
 
 impl Default for CalloutApp {
     fn default() -> Self {
         Self {
-            scene: Scene::new(),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            canvas_state: CanvasState::default(),
+            tabs: vec![CanvasTab::new(1, "Canvas 1")],
+            active_tab: 0,
+            next_tab_id: 2,
             active_tool: Tool::Select,
             tool_defaults: ToolDefaults::default(),
-            export_config: ExportConfig::default(),
             save_dir: default_save_dir(),
             status_message: "Ready — click Snip Screen or pick a drawing tool".to_string(),
             renaming_layer_id: None,
             rename_buffer: String::new(),
-            snip_overlay: None,
+            snip_mode: SnipMode::Idle,
         }
     }
 }
 
 impl CalloutApp {
-    fn push_undo_snapshot(undo_stack: &mut Vec<Scene>, redo_stack: &mut Vec<Scene>, snapshot: &Scene) {
-        undo_stack.push(snapshot.clone());
-        if undo_stack.len() > 50 {
-            undo_stack.remove(0);
-        }
-        redo_stack.clear();
+    #[inline]
+    fn tab(&self) -> &CanvasTab {
+        &self.tabs[self.active_tab.min(self.tabs.len() - 1)]
     }
 
-    fn undo(&mut self) {
-        if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.scene.clone());
-            self.scene = prev;
-            if let Some(sel) = self.canvas_state.selected_id {
-                if self.scene.find_element(sel).is_none() {
-                    self.canvas_state.selected_id = None;
+    #[inline]
+    fn tab_mut(&mut self) -> &mut CanvasTab {
+        let idx = self.active_tab.min(self.tabs.len() - 1);
+        &mut self.tabs[idx]
+    }
+
+    fn new_tab(&mut self) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(CanvasTab::new(id, format!("Canvas {id}")));
+        self.active_tab = self.tabs.len() - 1;
+        self.renaming_layer_id = None;
+        self.status_message = format!("Created Canvas {id}");
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if self.tabs.len() <= 1 {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs[0] = CanvasTab::new(id, "Canvas 1");
+            self.active_tab = 0;
+            self.renaming_layer_id = None;
+            self.status_message = "Reset canvas".to_string();
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.renaming_layer_id = None;
+    }
+
+    fn open_callout_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Callout Canvas", &["callout"])
+            .pick_file()
+        else {
+            return;
+        };
+        match load_canvas_file(&path) {
+            Ok(scene) => {
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Canvas")
+                    .to_string();
+
+                let target_idx = if self.tab().is_blank_clean() {
+                    self.active_tab
+                } else {
+                    let id = self.next_tab_id;
+                    self.next_tab_id += 1;
+                    self.tabs.push(CanvasTab::new(id, title.clone()));
+                    self.tabs.len() - 1
+                };
+                self.active_tab = target_idx;
+
+                let tab = self.tab_mut();
+                tab.title = title;
+                tab.file_path = Some(path.clone());
+                tab.dirty = false;
+                tab.scene = scene;
+                tab.undo_stack.clear();
+                tab.redo_stack.clear();
+                tab.canvas.selected_id = None;
+                tab.canvas.prune_textures(&tab.scene);
+                let bounds = tab.scene.auto_canvas_bounds();
+                if let Some(rect) = tab.canvas.last_canvas_rect {
+                    tab.canvas.viewport.fit_bounds(bounds, rect);
+                } else {
+                    let c = bounds.center();
+                    tab.canvas.viewport.pan = egui::vec2(c.x, c.y);
                 }
-            }
-            self.canvas_state.prune_textures(&self.scene);
-            self.status_message = "Undid action".to_string();
-        }
-    }
-
-    fn redo(&mut self) {
-        if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.scene.clone());
-            self.scene = next;
-            if let Some(sel) = self.canvas_state.selected_id {
-                if self.scene.find_element(sel).is_none() {
-                    self.canvas_state.selected_id = None;
-                }
-            }
-            self.canvas_state.prune_textures(&self.scene);
-            self.status_message = "Redid action".to_string();
-        }
-    }
-
-    fn begin_snip_overlay(&mut self, ctx: &egui::Context) {
-        match capture_virtual_screen() {
-            Ok(screen) => {
-                let img = ColorImage::from_rgba_unmultiplied(
-                    [screen.width as usize, screen.height as usize],
-                    &screen.rgba,
-                );
-                let texture = ctx.load_texture("snip_overlay_bg", img, TextureOptions::LINEAR);
-                self.snip_overlay = Some(SnipOverlayState {
-                    screen,
-                    texture,
-                    drag_start: None,
-                    drag_current: None,
-                });
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                self.status_message = "Drag to snip region (Esc to cancel)".to_string();
+                self.renaming_layer_id = None;
+                self.status_message = format!("Opened {}", path.display());
             }
             Err(err) => {
-                self.status_message = format!("Snip failed: {err}");
+                self.status_message = format!("Open failed: {err}");
             }
         }
     }
 
-    fn end_snip_overlay(&mut self, ctx: &egui::Context) {
-        self.snip_overlay = None;
+    fn save_callout(&mut self, save_as: bool) {
+        let current_path = if save_as {
+            None
+        } else {
+            self.tab().file_path.clone()
+        };
+        let path = match current_path {
+            Some(p) => p,
+            None => {
+                let default_name = format!("{}.callout", self.tab().title);
+                let Some(picked) = rfd::FileDialog::new()
+                    .add_filter("Callout Canvas", &["callout"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                else {
+                    return;
+                };
+                picked
+            }
+        };
+
+        let result = save_canvas_file(&self.tab().scene, &path);
+        match result {
+            Ok(()) => {
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Canvas")
+                    .to_string();
+                let tab = self.tab_mut();
+                tab.title = title;
+                tab.file_path = Some(path.clone());
+                tab.dirty = false;
+                self.status_message = format!("Saved {}", path.display());
+            }
+            Err(err) => {
+                self.status_message = format!("Save failed: {err}");
+            }
+        }
+    }
+
+    fn start_snip(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.snip_mode = SnipMode::Pending {
+            capture_at: Instant::now() + Duration::from_millis(250),
+        };
+        ctx.request_repaint_after(Duration::from_millis(50));
+        self.status_message = "Preparing screen snip...".to_string();
+    }
+
+    fn restore_window_from_snip(&mut self, ctx: &egui::Context) {
+        self.snip_mode = SnipMode::Idle;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
     fn show_snip_overlay(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.end_snip_overlay(ctx);
+            self.restore_window_from_snip(ctx);
             self.status_message = "Snip cancelled".to_string();
             return;
         }
@@ -142,14 +308,16 @@ impl CalloutApp {
                 let resp = ui.allocate_rect(full_rect, egui::Sense::click_and_drag());
                 let painter = ui.painter_at(full_rect);
 
-                if let Some(overlay) = &mut self.snip_overlay {
+                if let SnipMode::Overlay(overlay) = &mut self.snip_mode {
                     let uv_full =
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                     painter.image(overlay.texture.id(), full_rect, uv_full, Color32::WHITE);
                     painter.rect_filled(full_rect, 0.0, Color32::from_black_alpha(120));
 
                     if resp.drag_started() {
-                        let pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(full_rect.min);
+                        let pos = ctx
+                            .input(|i| i.pointer.interact_pos())
+                            .unwrap_or(full_rect.min);
                         overlay.drag_start = Some(pos);
                         overlay.drag_current = Some(pos);
                     } else if resp.dragged() {
@@ -178,10 +346,13 @@ impl CalloutApp {
                                 Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
                             );
 
-                            let px_w = (uv.width() * overlay.screen.width as f32).round().max(1.0) as u32;
-                            let px_h = (uv.height() * overlay.screen.height as f32).round().max(1.0) as u32;
+                            let px_w =
+                                (uv.width() * overlay.screen.width as f32).round().max(1.0) as u32;
+                            let px_h =
+                                (uv.height() * overlay.screen.height as f32).round().max(1.0) as u32;
                             let label = format!("{px_w} × {px_h} px");
-                            let badge_pos = egui::pos2(sel_rect.min.x, (sel_rect.min.y - 24.0).max(4.0));
+                            let badge_pos =
+                                egui::pos2(sel_rect.min.x, (sel_rect.min.y - 24.0).max(4.0));
                             let galley = painter.layout_no_wrap(
                                 label,
                                 egui::FontId::proportional(14.0),
@@ -196,11 +367,17 @@ impl CalloutApp {
                                 Rounding::same(4.0),
                                 Color32::from_rgba_unmultiplied(15, 23, 42, 220),
                             );
-                            painter.galley(badge_rect.min + egui::vec2(5.0, 2.0), galley, Color32::WHITE);
+                            painter.galley(
+                                badge_rect.min + egui::vec2(5.0, 2.0),
+                                galley,
+                                Color32::WHITE,
+                            );
 
                             if resp.drag_stopped() {
-                                let x = (uv.min.x * overlay.screen.width as f32).round().max(0.0) as u32;
-                                let y = (uv.min.y * overlay.screen.height as f32).round().max(0.0) as u32;
+                                let x = (uv.min.x * overlay.screen.width as f32).round().max(0.0)
+                                    as u32;
+                                let y = (uv.min.y * overlay.screen.height as f32).round().max(0.0)
+                                    as u32;
                                 completed_crop = crop_rgba(&overlay.screen, x, y, px_w, px_h);
                             }
                         } else if resp.drag_stopped() {
@@ -212,15 +389,17 @@ impl CalloutApp {
             });
 
         if let Some(cropped) = completed_crop {
-            self.end_snip_overlay(ctx);
+            self.restore_window_from_snip(ctx);
             if cropped.width >= 2 && cropped.height >= 2 {
-                Self::push_undo_snapshot(&mut self.undo_stack, &mut self.redo_stack, &self.scene);
+                let tab = self.tab_mut();
+                let snapshot = tab.scene.clone();
+                tab.push_undo(&snapshot);
                 let size = Vec2::new(cropped.width as f32, cropped.height as f32);
                 let pos = Vec2::new(
-                    self.canvas_state.viewport.pan.x - size.x * 0.5,
-                    self.canvas_state.viewport.pan.y - size.y * 0.5,
+                    tab.canvas.viewport.pan.x - size.x * 0.5,
+                    tab.canvas.viewport.pan.y - size.y * 0.5,
                 );
-                let id = self.scene.add_element(
+                let id = tab.scene.add_element(
                     format!("Snip {}×{}", cropped.width, cropped.height),
                     ElementKind::SnipImage(SnipImageElement {
                         pos,
@@ -232,14 +411,15 @@ impl CalloutApp {
                         lock_aspect: true,
                     }),
                 );
-                self.canvas_state.selected_id = Some(id);
-                self.active_tool = Tool::Select;
-                if let Some(rect) = self.canvas_state.last_canvas_rect {
-                    self.canvas_state
+                tab.canvas.selected_id = Some(id);
+                if let Some(rect) = tab.canvas.last_canvas_rect {
+                    tab.canvas
                         .viewport
-                        .fit_bounds(self.scene.auto_canvas_bounds(), rect);
+                        .fit_bounds(tab.scene.auto_canvas_bounds(), rect);
                 }
-                self.status_message = format!("Inserted {}×{} px snip", cropped.width, cropped.height);
+                self.active_tool = Tool::Select;
+                self.status_message =
+                    format!("Inserted {}×{} px snip", cropped.width, cropped.height);
             }
         }
     }
@@ -247,21 +427,36 @@ impl CalloutApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.wants_keyboard_input();
         if ctx.input(|i| i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::Z)) {
-            self.undo();
+            if self.tab_mut().undo() {
+                self.status_message = "Undid action".to_string();
+            }
         } else if ctx.input(|i| {
             (i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::Y))
                 || (i.modifiers.matches_logically(Modifiers::CTRL | Modifiers::SHIFT)
                     && i.key_pressed(Key::Z))
         }) {
-            self.redo();
+            if self.tab_mut().redo() {
+                self.status_message = "Redid action".to_string();
+            }
+        } else if ctx.input(|i| i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::T))
+        {
+            self.new_tab();
+        } else if ctx.input(|i| i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::O))
+        {
+            self.open_callout_dialog();
+        } else if ctx.input(|i| i.modifiers.matches_logically(Modifiers::CTRL) && i.key_pressed(Key::S))
+        {
+            self.save_callout(false);
         } else if !wants_kb
             && ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
         {
-            if let Some(sel) = self.canvas_state.selected_id {
-                Self::push_undo_snapshot(&mut self.undo_stack, &mut self.redo_stack, &self.scene);
-                if self.scene.remove_element(sel) {
-                    self.canvas_state.selected_id = None;
-                    self.canvas_state.prune_textures(&self.scene);
+            let tab = self.tab_mut();
+            if let Some(sel) = tab.canvas.selected_id {
+                let snapshot = tab.scene.clone();
+                tab.push_undo(&snapshot);
+                if tab.scene.remove_element(sel) {
+                    tab.canvas.selected_id = None;
+                    tab.canvas.prune_textures(&tab.scene);
                     self.status_message = "Deleted element".to_string();
                 }
             }
@@ -269,9 +464,62 @@ impl CalloutApp {
             if self.active_tool != Tool::Select {
                 self.active_tool = Tool::Select;
             } else {
-                self.canvas_state.selected_id = None;
+                self.tab_mut().canvas.selected_id = None;
             }
         }
+    }
+
+    fn show_tab_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("tab_bar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut switch_to: Option<usize> = None;
+                let mut close_idx: Option<usize> = None;
+
+                for (idx, tab) in self.tabs.iter().enumerate() {
+                    let is_active = idx == self.active_tab;
+                    let label = if tab.dirty {
+                        format!("{}*", tab.title)
+                    } else {
+                        tab.title.clone()
+                    };
+                    egui::Frame::none()
+                        .fill(if is_active {
+                            Color32::from_rgba_unmultiplied(59, 130, 246, 55)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui.selectable_label(is_active, label).clicked() {
+                                    switch_to = Some(idx);
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Close tab")
+                                    .clicked()
+                                {
+                                    close_idx = Some(idx);
+                                }
+                            });
+                        });
+                }
+
+                if ui.small_button("+").on_hover_text("New Tab (Ctrl+T)").clicked() {
+                    self.new_tab();
+                }
+
+                if let Some(idx) = switch_to {
+                    self.active_tab = idx;
+                    self.renaming_layer_id = None;
+                }
+                if let Some(idx) = close_idx {
+                    self.close_tab(idx);
+                }
+            });
+        });
     }
 
     fn show_top_toolbar(&mut self, ctx: &egui::Context) {
@@ -279,10 +527,10 @@ impl CalloutApp {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .button("Snip Screen")
-                    .on_hover_text("Capture a region from the screen")
+                    .on_hover_text("Hide window briefly and capture a region from the screen")
                     .clicked()
                 {
-                    self.begin_snip_overlay(ctx);
+                    self.start_snip(ctx);
                 }
 
                 ui.separator();
@@ -296,25 +544,49 @@ impl CalloutApp {
 
                 ui.separator();
 
+                let can_undo = !self.tab().undo_stack.is_empty();
+                let can_redo = !self.tab().redo_stack.is_empty();
                 if ui
-                    .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                    .add_enabled(can_undo, egui::Button::new("Undo"))
                     .on_hover_text("Ctrl+Z")
                     .clicked()
+                    && self.tab_mut().undo()
                 {
-                    self.undo();
+                    self.status_message = "Undid action".to_string();
                 }
                 if ui
-                    .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                    .add_enabled(can_redo, egui::Button::new("Redo"))
                     .on_hover_text("Ctrl+Y")
                     .clicked()
+                    && self.tab_mut().redo()
                 {
-                    self.redo();
+                    self.status_message = "Redid action".to_string();
+                }
+
+                ui.separator();
+
+                if ui.button("Open").on_hover_text("Open .callout file (Ctrl+O)").clicked() {
+                    self.open_callout_dialog();
+                }
+                if ui
+                    .button("Save .callout")
+                    .on_hover_text("Save .callout project file (Ctrl+S)")
+                    .clicked()
+                {
+                    self.save_callout(false);
+                }
+                if ui.button("Save As").clicked() {
+                    self.save_callout(true);
                 }
 
                 ui.separator();
 
                 if ui.button("Copy PNG").clicked() {
-                    match copy_scene_to_clipboard(&self.scene, &self.export_config) {
+                    let res = {
+                        let tab = self.tab();
+                        copy_scene_to_clipboard(&tab.scene, &tab.export_config)
+                    };
+                    match res {
                         Ok((scale, w, h)) => {
                             self.status_message =
                                 format!("Copied {w}×{h} px PNG (@ {scale:.2}×) to clipboard");
@@ -326,7 +598,11 @@ impl CalloutApp {
                 }
 
                 if ui.button("Save PNG").clicked() {
-                    match save_scene_png(&self.scene, &self.export_config, &self.save_dir) {
+                    let res = {
+                        let tab = self.tab();
+                        save_scene_png(&tab.scene, &tab.export_config, &self.save_dir)
+                    };
+                    match res {
                         Ok((path, scale, w, h)) => {
                             self.status_message = format!(
                                 "Saved {w}×{h} px (@ {scale:.2}×) to {}",
@@ -339,7 +615,6 @@ impl CalloutApp {
                     }
                 }
 
-                // Folder dropdown selector
                 let folder_name = self
                     .save_dir
                     .file_name()
@@ -377,13 +652,14 @@ impl CalloutApp {
 
                 ui.separator();
 
-                ui.checkbox(&mut self.export_config.auto_scale, "Auto Scale");
-                let (scale, ew, eh) = calculate_auto_scale(&self.scene, &self.export_config);
-                if self.export_config.auto_scale {
+                let tab = self.tab_mut();
+                ui.checkbox(&mut tab.export_config.auto_scale, "Auto Scale");
+                let (scale, ew, eh) = calculate_auto_scale(&tab.scene, &tab.export_config);
+                if tab.export_config.auto_scale {
                     ui.label(format!("{ew}×{eh} @ {scale:.2}×"));
                 } else {
                     ui.add(
-                        egui::Slider::new(&mut self.export_config.manual_scale, 0.5..=8.0)
+                        egui::Slider::new(&mut tab.export_config.manual_scale, 0.5..=8.0)
                             .step_by(0.25)
                             .suffix("×"),
                     );
@@ -394,31 +670,27 @@ impl CalloutApp {
 
     fn show_layers_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("layers_panel")
-            .default_width(230.0)
+            .default_width(240.0)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Layers");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_remove = self.scene.layers.len() > 1;
+                        let can_remove = self.tab().scene.layers.len() > 1;
                         if ui.add_enabled(can_remove, egui::Button::new("-")).clicked() {
-                            Self::push_undo_snapshot(
-                                &mut self.undo_stack,
-                                &mut self.redo_stack,
-                                &self.scene,
-                            );
-                            let active = self.scene.active_layer_id;
-                            self.scene.remove_layer(active);
-                            self.canvas_state.prune_textures(&self.scene);
+                            let tab = self.tab_mut();
+                            let snap = tab.scene.clone();
+                            tab.push_undo(&snap);
+                            let active = tab.scene.active_layer_id;
+                            tab.scene.remove_layer(active);
+                            tab.canvas.prune_textures(&tab.scene);
                         }
                         if ui.button("+").clicked() {
-                            Self::push_undo_snapshot(
-                                &mut self.undo_stack,
-                                &mut self.redo_stack,
-                                &self.scene,
-                            );
-                            let num = self.scene.layers.len() + 1;
-                            self.scene.add_layer(format!("Layer {num}"));
+                            let tab = self.tab_mut();
+                            let snap = tab.scene.clone();
+                            tab.push_undo(&snap);
+                            let num = tab.scene.layers.len() + 1;
+                            tab.scene.add_layer(format!("Layer {num}"));
                         }
                     });
                 });
@@ -427,44 +699,65 @@ impl CalloutApp {
                 let mut layer_action: Option<LayerAction> = None;
                 let mut select_el: Option<u64> = None;
                 let mut toggle_el_vis: Option<u64> = None;
+                let mut dnd_move_layer: Option<(u64, usize)> = None;
+                let mut dnd_move_element: Option<(u64, u64)> = None;
+
+                let tab_id = self.tab().id;
+                let active_layer_id = self.tab().scene.active_layer_id;
+                let selected_id = self.tab().canvas.selected_id;
+                let layers_snapshot: Vec<(usize, u64, String, bool, bool, Vec<(u64, String, bool)>)> = self
+                    .tab()
+                    .scene
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(idx, l)| {
+                        let els = l
+                            .elements
+                            .iter()
+                            .rev()
+                            .map(|e| (e.id, e.name.clone(), e.visible))
+                            .collect();
+                        (idx, l.id, l.name.clone(), l.visible, l.locked, els)
+                    })
+                    .collect();
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    let layer_ids: Vec<u64> = self.scene.layers.iter().rev().map(|l| l.id).collect();
-                    for layer_id in layer_ids {
-                        let Some(layer) = self.scene.layers.iter().find(|l| l.id == layer_id) else {
-                            continue;
-                        };
-                        let is_active = self.scene.active_layer_id == layer.id;
+                    for (dst_idx, layer_id, layer_name, layer_vis, layer_locked, elements) in
+                        layers_snapshot
+                    {
+                        let is_active = active_layer_id == layer_id;
                         let frame_fill = if is_active {
                             Color32::from_rgba_unmultiplied(59, 130, 246, 40)
                         } else {
                             Color32::TRANSPARENT
                         };
 
-                        egui::Frame::none()
+                        let frame_resp = egui::Frame::none()
                             .fill(frame_fill)
                             .inner_margin(4.0)
                             .rounding(4.0)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let vis_label = if layer.visible { "V" } else { "-" };
+                                    let vis_label = if layer_vis { "V" } else { "-" };
                                     if ui
                                         .small_button(vis_label)
                                         .on_hover_text("Toggle visibility")
                                         .clicked()
                                     {
-                                        layer_action = Some(LayerAction::ToggleVisible(layer.id));
+                                        layer_action = Some(LayerAction::ToggleVisible(layer_id));
                                     }
-                                    let lock_label = if layer.locked { "L" } else { "U" };
+                                    let lock_label = if layer_locked { "L" } else { "U" };
                                     if ui
                                         .small_button(lock_label)
                                         .on_hover_text("Toggle lock")
                                         .clicked()
                                     {
-                                        layer_action = Some(LayerAction::ToggleLock(layer.id));
+                                        layer_action = Some(LayerAction::ToggleLock(layer_id));
                                     }
 
-                                    if self.renaming_layer_id == Some(layer.id) {
+                                    if self.renaming_layer_id == Some(layer_id) {
                                         let resp = ui.add(
                                             egui::TextEdit::singleline(&mut self.rename_buffer)
                                                 .desired_width(90.0),
@@ -473,18 +766,29 @@ impl CalloutApp {
                                             || ui.input(|i| i.key_pressed(Key::Enter))
                                         {
                                             layer_action = Some(LayerAction::CommitRename(
-                                                layer.id,
+                                                layer_id,
                                                 self.rename_buffer.clone(),
                                             ));
                                         }
                                     } else {
-                                        let resp = ui.selectable_label(is_active, &layer.name);
-                                        if resp.clicked() {
-                                            layer_action = Some(LayerAction::SetActive(layer.id));
+                                        let drag_id = egui::Id::new(("layer_dnd", tab_id, layer_id));
+                                        let inner = ui.dnd_drag_source(
+                                            drag_id,
+                                            LayerDndPayload::Layer(layer_id),
+                                            |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("::");
+                                                    ui.selectable_label(is_active, &layer_name)
+                                                })
+                                                .inner
+                                            },
+                                        );
+                                        if inner.inner.clicked() {
+                                            layer_action = Some(LayerAction::SetActive(layer_id));
                                         }
-                                        if resp.double_clicked() {
-                                            self.renaming_layer_id = Some(layer.id);
-                                            self.rename_buffer = layer.name.clone();
+                                        if inner.inner.double_clicked() {
+                                            self.renaming_layer_id = Some(layer_id);
+                                            self.rename_buffer = layer_name.clone();
                                         }
                                     }
 
@@ -492,105 +796,151 @@ impl CalloutApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui.small_button("v").clicked() {
-                                                layer_action = Some(LayerAction::MoveDown(layer.id));
+                                                layer_action = Some(LayerAction::MoveDown(layer_id));
                                             }
                                             if ui.small_button("^").clicked() {
-                                                layer_action = Some(LayerAction::MoveUp(layer.id));
+                                                layer_action = Some(LayerAction::MoveUp(layer_id));
                                             }
                                         },
                                     );
                                 });
 
-                                if !layer.elements.is_empty() {
+                                if !elements.is_empty() {
                                     egui::CollapsingHeader::new(format!(
                                         "{} items",
-                                        layer.elements.len()
+                                        elements.len()
                                     ))
-                                    .id_salt(format!("layer_items_{}", layer.id))
+                                    .id_salt(("layer_items", tab_id, layer_id))
                                     .default_open(true)
                                     .show(ui, |ui| {
-                                        for el in layer.elements.iter().rev() {
+                                        for (el_id, el_name, el_vis) in &elements {
                                             ui.horizontal(|ui| {
-                                                let ev = if el.visible { "V" } else { "-" };
+                                                let ev = if *el_vis { "V" } else { "-" };
                                                 if ui.small_button(ev).clicked() {
-                                                    toggle_el_vis = Some(el.id);
+                                                    toggle_el_vis = Some(*el_id);
                                                 }
-                                                let selected =
-                                                    self.canvas_state.selected_id == Some(el.id);
-                                                if ui
-                                                    .selectable_label(selected, &el.name)
-                                                    .clicked()
-                                                {
-                                                    select_el = Some(el.id);
+                                                let selected = selected_id == Some(*el_id);
+                                                let dnd_id =
+                                                    egui::Id::new(("elem_dnd", tab_id, *el_id));
+                                                let drag_resp = ui.dnd_drag_source(
+                                                    dnd_id,
+                                                    LayerDndPayload::Element(*el_id),
+                                                    |ui| ui.selectable_label(selected, el_name),
+                                                );
+                                                if drag_resp.inner.clicked() {
+                                                    select_el = Some(*el_id);
                                                 }
                                             });
                                         }
                                     });
                                 }
                             });
+
+                        // Highlight valid drop targets and process drop payload.
+                        if let Some(payload) =
+                            frame_resp.response.dnd_hover_payload::<LayerDndPayload>()
+                        {
+                            let valid = match *payload {
+                                LayerDndPayload::Layer(src_id) => src_id != layer_id,
+                                LayerDndPayload::Element(el_id) => {
+                                    !elements.iter().any(|(id, _, _)| *id == el_id)
+                                }
+                            };
+                            if valid {
+                                ui.painter().rect_stroke(
+                                    frame_resp.response.rect,
+                                    4.0,
+                                    Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
+                                );
+                            }
+                        }
+
+                        if let Some(payload) =
+                            frame_resp.response.dnd_release_payload::<LayerDndPayload>()
+                        {
+                            match *payload {
+                                LayerDndPayload::Layer(src_id) if src_id != layer_id => {
+                                    dnd_move_layer = Some((src_id, dst_idx));
+                                }
+                                LayerDndPayload::Element(el_id) => {
+                                    dnd_move_element = Some((el_id, layer_id));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 });
 
+                if let Some((src_id, dst_idx)) = dnd_move_layer {
+                    let tab = self.tab_mut();
+                    let snap = tab.scene.clone();
+                    if tab.scene.move_layer_to(src_id, dst_idx) {
+                        tab.push_undo(&snap);
+                        self.status_message = "Reordered layer".to_string();
+                    }
+                }
+                if let Some((el_id, target_layer_id)) = dnd_move_element {
+                    let tab = self.tab_mut();
+                    let snap = tab.scene.clone();
+                    if tab.scene.move_element_to_layer(el_id, target_layer_id) {
+                        tab.push_undo(&snap);
+                        self.status_message = "Moved element to layer".to_string();
+                    }
+                }
                 if let Some(id) = select_el {
-                    self.canvas_state.selected_id = Some(id);
+                    self.tab_mut().canvas.selected_id = Some(id);
                     self.active_tool = Tool::Select;
                 }
                 if let Some(id) = toggle_el_vis {
-                    Self::push_undo_snapshot(&mut self.undo_stack, &mut self.redo_stack, &self.scene);
-                    if let Some(el) = self.scene.find_element_mut(id) {
+                    let tab = self.tab_mut();
+                    let snap = tab.scene.clone();
+                    tab.push_undo(&snap);
+                    if let Some(el) = tab.scene.find_element_mut(id) {
                         el.visible = !el.visible;
                     }
                 }
                 if let Some(act) = layer_action {
                     match act {
                         LayerAction::SetActive(id) => {
-                            self.scene.active_layer_id = id;
+                            self.tab_mut().scene.active_layer_id = id;
                         }
                         LayerAction::ToggleVisible(id) => {
-                            Self::push_undo_snapshot(
-                                &mut self.undo_stack,
-                                &mut self.redo_stack,
-                                &self.scene,
-                            );
-                            if let Some(l) = self.scene.layers.iter_mut().find(|l| l.id == id) {
+                            let tab = self.tab_mut();
+                            let snap = tab.scene.clone();
+                            tab.push_undo(&snap);
+                            if let Some(l) = tab.scene.layers.iter_mut().find(|l| l.id == id) {
                                 l.visible = !l.visible;
                             }
                         }
                         LayerAction::ToggleLock(id) => {
-                            Self::push_undo_snapshot(
-                                &mut self.undo_stack,
-                                &mut self.redo_stack,
-                                &self.scene,
-                            );
-                            if let Some(l) = self.scene.layers.iter_mut().find(|l| l.id == id) {
+                            let tab = self.tab_mut();
+                            let snap = tab.scene.clone();
+                            tab.push_undo(&snap);
+                            if let Some(l) = tab.scene.layers.iter_mut().find(|l| l.id == id) {
                                 l.locked = !l.locked;
                             }
                         }
                         LayerAction::MoveUp(id) => {
-                            Self::push_undo_snapshot(
-                                &mut self.undo_stack,
-                                &mut self.redo_stack,
-                                &self.scene,
-                            );
-                            self.scene.move_layer_up(id);
+                            let tab = self.tab_mut();
+                            let snap = tab.scene.clone();
+                            if tab.scene.move_layer_up(id) {
+                                tab.push_undo(&snap);
+                            }
                         }
                         LayerAction::MoveDown(id) => {
-                            Self::push_undo_snapshot(
-                                &mut self.undo_stack,
-                                &mut self.redo_stack,
-                                &self.scene,
-                            );
-                            self.scene.move_layer_down(id);
+                            let tab = self.tab_mut();
+                            let snap = tab.scene.clone();
+                            if tab.scene.move_layer_down(id) {
+                                tab.push_undo(&snap);
+                            }
                         }
                         LayerAction::CommitRename(id, name) => {
                             let trimmed = name.trim();
                             if !trimmed.is_empty() {
-                                Self::push_undo_snapshot(
-                                    &mut self.undo_stack,
-                                    &mut self.redo_stack,
-                                    &self.scene,
-                                );
-                                if let Some(l) = self.scene.layers.iter_mut().find(|l| l.id == id) {
+                                let tab = self.tab_mut();
+                                let snap = tab.scene.clone();
+                                tab.push_undo(&snap);
+                                if let Some(l) = tab.scene.layers.iter_mut().find(|l| l.id == id) {
                                     l.name = trimmed.to_string();
                                 }
                             }
@@ -609,13 +959,15 @@ impl CalloutApp {
                 ui.heading("Inspector");
                 ui.separator();
 
-                let Some(sel_id) = self.canvas_state.selected_id else {
+                let sel_id = self.tab().canvas.selected_id;
+                let Some(sel_id) = sel_id else {
                     self.show_scene_and_tool_defaults_inspector(ui);
                     return;
                 };
 
-                let Some(existing) = self.scene.find_element(sel_id).cloned() else {
-                    self.canvas_state.selected_id = None;
+                let existing = self.tab().scene.find_element(sel_id).cloned();
+                let Some(existing) = existing else {
+                    self.tab_mut().canvas.selected_id = None;
                     self.show_scene_and_tool_defaults_inspector(ui);
                     return;
                 };
@@ -708,7 +1060,12 @@ impl CalloutApp {
                         }
                         ElementKind::Ellipse(e) => {
                             edit_stroke_style(ui, &mut e.stroke, "ellipse_stroke");
-                            edit_optional_color(ui, "Fill", &mut e.fill, Color::rgba(37, 99, 235, 64));
+                            edit_optional_color(
+                                ui,
+                                "Fill",
+                                &mut e.fill,
+                                Color::rgba(37, 99, 235, 64),
+                            );
                         }
                         ElementKind::Text(t) => {
                             ui.label("Text:");
@@ -777,7 +1134,9 @@ impl CalloutApp {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Z Length:");
-                                    ui.add(egui::DragValue::new(&mut cs.z_len).range(20.0..=2000.0));
+                                    ui.add(
+                                        egui::DragValue::new(&mut cs.z_len).range(20.0..=2000.0),
+                                    );
                                 });
                                 let mut z_deg = cs.z_angle_rad.to_degrees();
                                 if ui
@@ -799,24 +1158,30 @@ impl CalloutApp {
                 });
 
                 if delete_requested {
-                    Self::push_undo_snapshot(&mut self.undo_stack, &mut self.redo_stack, &self.scene);
-                    self.scene.remove_element(sel_id);
-                    self.canvas_state.selected_id = None;
-                    self.canvas_state.prune_textures(&self.scene);
+                    let tab = self.tab_mut();
+                    let snap = tab.scene.clone();
+                    tab.push_undo(&snap);
+                    tab.scene.remove_element(sel_id);
+                    tab.canvas.selected_id = None;
+                    tab.canvas.prune_textures(&tab.scene);
                     self.status_message = "Deleted element".to_string();
                 } else if duplicate_requested {
-                    Self::push_undo_snapshot(&mut self.undo_stack, &mut self.redo_stack, &self.scene);
+                    let tab = self.tab_mut();
+                    let snap = tab.scene.clone();
+                    tab.push_undo(&snap);
                     let mut dup_name = format!("{} Copy", edited.name);
                     let dup_kind = edited.kind.clone();
-                    let new_id = self.scene.add_element(std::mem::take(&mut dup_name), dup_kind);
-                    if let Some(el) = self.scene.find_element_mut(new_id) {
+                    let new_id = tab.scene.add_element(std::mem::take(&mut dup_name), dup_kind);
+                    if let Some(el) = tab.scene.find_element_mut(new_id) {
                         el.translate(Vec2::new(20.0, 20.0));
                     }
-                    self.canvas_state.selected_id = Some(new_id);
+                    tab.canvas.selected_id = Some(new_id);
                     self.status_message = "Duplicated element".to_string();
                 } else if edited != existing {
-                    Self::push_undo_snapshot(&mut self.undo_stack, &mut self.redo_stack, &self.scene);
-                    if let Some(slot) = self.scene.find_element_mut(sel_id) {
+                    let tab = self.tab_mut();
+                    let snap = tab.scene.clone();
+                    tab.push_undo(&snap);
+                    if let Some(slot) = tab.scene.find_element_mut(sel_id) {
                         *slot = edited;
                     }
                 }
@@ -834,31 +1199,39 @@ impl CalloutApp {
                 "def_sh",
             );
             edit_arrowhead_combo(ui, "End Head", &mut self.tool_defaults.end_head, "def_eh");
-            ui.add(egui::Slider::new(&mut self.tool_defaults.head_size, 4.0..=36.0).text("Head Size"));
+            ui.add(
+                egui::Slider::new(&mut self.tool_defaults.head_size, 4.0..=36.0).text("Head Size"),
+            );
             edit_optional_color(
                 ui,
                 "Default Fill",
                 &mut self.tool_defaults.fill,
                 Color::rgba(37, 99, 235, 64),
             );
-            ui.add(egui::Slider::new(&mut self.tool_defaults.font_size, 8.0..=72.0).text("Font Size"));
+            ui.add(
+                egui::Slider::new(&mut self.tool_defaults.font_size, 8.0..=72.0).text("Font Size"),
+            );
             edit_dimension_mode_combo(ui, &mut self.tool_defaults.dimension_mode, "def_dim_mode");
 
             ui.separator();
             ui.strong("Canvas Settings");
-            let mut pad = self.scene.canvas_padding;
+            let mut pad = self.tab().scene.canvas_padding;
             if ui
                 .add(egui::Slider::new(&mut pad, 0.0..=200.0).text("Padding"))
                 .changed()
             {
-                Self::push_undo_snapshot(&mut self.undo_stack, &mut self.redo_stack, &self.scene);
-                self.scene.canvas_padding = pad;
+                let tab = self.tab_mut();
+                let snap = tab.scene.clone();
+                tab.push_undo(&snap);
+                tab.scene.canvas_padding = pad;
             }
-            let mut bg = self.scene.background;
+            let mut bg = self.tab().scene.background;
             edit_optional_color(ui, "Background", &mut bg, Color::WHITE);
-            if bg != self.scene.background {
-                Self::push_undo_snapshot(&mut self.undo_stack, &mut self.redo_stack, &self.scene);
-                self.scene.background = bg;
+            if bg != self.tab().scene.background {
+                let tab = self.tab_mut();
+                let snap = tab.scene.clone();
+                tab.push_undo(&snap);
+                tab.scene.background = bg;
             }
         });
     }
@@ -866,20 +1239,20 @@ impl CalloutApp {
     fn show_status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("Zoom: {:.0}%", self.canvas_state.viewport.zoom * 100.0));
+                ui.label(format!("Zoom: {:.0}%", self.tab().canvas.viewport.zoom * 100.0));
                 if ui.small_button("Fit").clicked() {
-                    if let Some(rect) = self.canvas_state.last_canvas_rect {
-                        self.canvas_state
-                            .viewport
-                            .fit_bounds(self.scene.auto_canvas_bounds(), rect);
+                    let tab = self.tab_mut();
+                    if let Some(rect) = tab.canvas.last_canvas_rect {
+                        let bounds = tab.scene.auto_canvas_bounds();
+                        tab.canvas.viewport.fit_bounds(bounds, rect);
                     }
                 }
                 if ui.small_button("100%").clicked() {
-                    self.canvas_state.viewport.zoom = 1.0;
+                    self.tab_mut().canvas.viewport.zoom = 1.0;
                 }
 
                 ui.separator();
-                let bounds = self.scene.auto_canvas_bounds();
+                let bounds = self.tab().scene.auto_canvas_bounds();
                 ui.label(format!(
                     "Canvas: {:.0}×{:.0}",
                     bounds.width(),
@@ -887,7 +1260,10 @@ impl CalloutApp {
                 ));
 
                 ui.separator();
-                let (scale, ew, eh) = calculate_auto_scale(&self.scene, &self.export_config);
+                let (scale, ew, eh) = {
+                    let tab = self.tab();
+                    calculate_auto_scale(&tab.scene, &tab.export_config)
+                };
                 ui.label(format!("Export PNG: {ew}×{eh} px @ {scale:.2}×"));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -900,12 +1276,48 @@ impl CalloutApp {
 
 impl eframe::App for CalloutApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.snip_overlay.is_some() {
-            self.show_snip_overlay(ctx);
-            return;
+        match &self.snip_mode {
+            SnipMode::Pending { capture_at } => {
+                if Instant::now() < *capture_at {
+                    ctx.request_repaint_after(Duration::from_millis(25));
+                    return;
+                }
+                match capture_virtual_screen() {
+                    Ok(screen) => {
+                        let img = ColorImage::from_rgba_unmultiplied(
+                            [screen.width as usize, screen.height as usize],
+                            &screen.rgba,
+                        );
+                        let texture =
+                            ctx.load_texture("snip_overlay_bg", img, TextureOptions::LINEAR);
+                        self.snip_mode = SnipMode::Overlay(SnipOverlayState {
+                            screen,
+                            texture,
+                            drag_start: None,
+                            drag_current: None,
+                        });
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        self.status_message = "Drag to snip region (Esc to cancel)".to_string();
+                    }
+                    Err(err) => {
+                        self.restore_window_from_snip(ctx);
+                        self.status_message = format!("Snip failed: {err}");
+                    }
+                }
+                return;
+            }
+            SnipMode::Overlay(_) => {
+                self.show_snip_overlay(ctx);
+                return;
+            }
+            SnipMode::Idle => {}
         }
 
         self.handle_shortcuts(ctx);
+        self.show_tab_bar(ctx);
         self.show_top_toolbar(ctx);
         self.show_status_bar(ctx);
         self.show_layers_panel(ctx);
@@ -914,16 +1326,31 @@ impl eframe::App for CalloutApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
-                let undo_stack = &mut self.undo_stack;
-                let redo_stack = &mut self.redo_stack;
+                let active_tool = &mut self.active_tool;
+                let tool_defaults = &self.tool_defaults;
+                let idx = self.active_tab.min(self.tabs.len() - 1);
+                let tab = &mut self.tabs[idx];
+                let scene = &mut tab.scene;
+                let canvas = &mut tab.canvas;
+                let undo_stack = &mut tab.undo_stack;
+                let redo_stack = &mut tab.redo_stack;
+                let dirty = &mut tab.dirty;
+
                 show_canvas(
                     ui,
                     ctx,
-                    &mut self.scene,
-                    &mut self.canvas_state,
-                    &mut self.active_tool,
-                    &self.tool_defaults,
-                    |snapshot| Self::push_undo_snapshot(undo_stack, redo_stack, snapshot),
+                    scene,
+                    canvas,
+                    active_tool,
+                    tool_defaults,
+                    |snapshot| {
+                        undo_stack.push(snapshot.clone());
+                        if undo_stack.len() > 50 {
+                            undo_stack.remove(0);
+                        }
+                        redo_stack.clear();
+                        *dirty = true;
+                    },
                 );
             });
     }
@@ -948,7 +1375,12 @@ fn edit_color_row(ui: &mut egui::Ui, label: &str, color: &mut Color) {
     });
 }
 
-fn edit_optional_color(ui: &mut egui::Ui, label: &str, color: &mut Option<Color>, default_val: Color) {
+fn edit_optional_color(
+    ui: &mut egui::Ui,
+    label: &str,
+    color: &mut Option<Color>,
+    default_val: Color,
+) {
     ui.horizontal(|ui| {
         let mut enabled = color.is_some();
         if ui.checkbox(&mut enabled, label).changed() {

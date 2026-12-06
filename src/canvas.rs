@@ -210,6 +210,7 @@ pub fn show_canvas(
     }
 
     // Handle pointer interaction state machine.
+    let shift_held = ui.input(|i| i.modifiers.shift);
     let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
     let middle_down = ctx.input(|i| i.pointer.middle_down());
     let primary_pressed = response.drag_started_by(egui::PointerButton::Primary)
@@ -306,7 +307,18 @@ pub fn show_canvas(
                     let hid = *handle_id;
                     if let Some(el) = scene.find_element_mut(id) {
                         if !el.locked {
-                            el.move_handle(hid, world_pos);
+                            let snapped = apply_handle_snap(el, hid, world_pos, shift_held);
+                            el.move_handle(hid, snapped);
+                            if shift_held {
+                                if let ElementKind::Ellipse(e) = &mut el.kind {
+                                    let r = match hid {
+                                        HandleId::RadiusX => e.radii.x,
+                                        HandleId::RadiusY => e.radii.y,
+                                        _ => e.radii.x.max(e.radii.y),
+                                    };
+                                    e.radii = Vec2::new(r, r);
+                                }
+                            }
                         }
                     }
                 }
@@ -344,7 +356,7 @@ pub fn show_canvas(
                 start_world,
                 current_world,
             } => {
-                *current_world = world_pos;
+                *current_world = apply_creation_snap(*create_tool, *start_world, world_pos, shift_held);
                 if primary_released || !primary_down {
                     let dist_px = start_world.distance(*current_world) * state.viewport.zoom;
                     if dist_px >= 4.0 {
@@ -1318,7 +1330,95 @@ pub fn to_color32(c: Color) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
+/// Snaps `target` around `anchor` to the nearest `step_deg`-degree angle increment,
+/// preserving distance from `anchor`.
+pub fn snap_point_to_angle(anchor: Vec2, target: Vec2, step_deg: f32) -> Vec2 {
+    let v = target - anchor;
+    let dist = v.length();
+    if dist <= 1e-6 || step_deg <= 0.0 {
+        return target;
+    }
+    let step_rad = step_deg.to_radians();
+    let angle = v.y.atan2(v.x);
+    let snapped = (angle / step_rad).round() * step_rad;
+    anchor + Vec2::new(snapped.cos() * dist, snapped.sin() * dist)
+}
+
+fn apply_creation_snap(tool: Tool, start: Vec2, target: Vec2, shift_held: bool) -> Vec2 {
+    if !shift_held {
+        return target;
+    }
+    match tool {
+        Tool::Line | Tool::Arrow | Tool::Curve | Tool::Dimension | Tool::CoordSystem => {
+            snap_point_to_angle(start, target, 15.0)
+        }
+        Tool::Ellipse => {
+            let d = target - start;
+            let side = d.x.abs().max(d.y.abs());
+            let sx = if d.x >= 0.0 { 1.0 } else { -1.0 };
+            let sy = if d.y >= 0.0 { 1.0 } else { -1.0 };
+            start + Vec2::new(sx * side, sy * side)
+        }
+        Tool::Select | Tool::Text => target,
+    }
+}
+
+fn apply_handle_snap(el: &Element, handle_id: HandleId, target: Vec2, shift_held: bool) -> Vec2 {
+    if !shift_held {
+        return target;
+    }
+    match &el.kind {
+        ElementKind::Line(l) => match handle_id {
+            HandleId::Start => snap_point_to_angle(l.end, target, 15.0),
+            HandleId::End => snap_point_to_angle(l.start, target, 15.0),
+            _ => target,
+        },
+        ElementKind::Arrow(a) => match handle_id {
+            HandleId::Start => snap_point_to_angle(a.end, target, 15.0),
+            HandleId::End => snap_point_to_angle(a.start, target, 15.0),
+            _ => target,
+        },
+        ElementKind::Dimension(d) => match handle_id {
+            HandleId::P1 | HandleId::Start => snap_point_to_angle(d.p2, target, 15.0),
+            HandleId::P2 | HandleId::End => snap_point_to_angle(d.p1, target, 15.0),
+            _ => target,
+        },
+        ElementKind::CoordSystem(cs) => match handle_id {
+            HandleId::AxisX | HandleId::AxisY | HandleId::AxisZ | HandleId::Rotate => {
+                snap_point_to_angle(cs.origin, target, 15.0)
+            }
+            _ => target,
+        },
+        _ => target,
+    }
+}
+
 #[inline]
 pub fn from_color32(c: Color32) -> Color {
     Color::rgba(c.r(), c.g(), c.b(), c.a())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_point_to_angle_snaps_to_15_degree_increments() {
+        let anchor = Vec2::new(100.0, 100.0);
+        let dist = 100.0_f32;
+
+        // ~43 deg -> 45 deg
+        let a43 = 43.0_f32.to_radians();
+        let p43 = anchor + Vec2::new(a43.cos() * dist, a43.sin() * dist);
+        let s45 = snap_point_to_angle(anchor, p43, 15.0);
+        let expected_45 = anchor + Vec2::new(45.0_f32.to_radians().cos() * dist, 45.0_f32.to_radians().sin() * dist);
+        assert!(s45.distance(expected_45) < 1e-3);
+        assert!((s45.distance(anchor) - dist).abs() < 1e-3);
+
+        // ~2 deg -> 0 deg
+        let a2 = 2.0_f32.to_radians();
+        let p2 = anchor + Vec2::new(a2.cos() * dist, a2.sin() * dist);
+        let s0 = snap_point_to_angle(anchor, p2, 15.0);
+        assert!(s0.distance(anchor + Vec2::new(dist, 0.0)) < 1e-3);
+    }
 }

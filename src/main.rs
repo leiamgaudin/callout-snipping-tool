@@ -2,6 +2,7 @@ mod app;
 mod canvas;
 mod export;
 mod model;
+mod project;
 mod snip;
 
 use app::CalloutApp;

@@ -1,8 +1,10 @@
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 /// 2D point or vector in scene-space coordinates (logical pixels).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Vec2 {
     pub x: f32,
     pub y: f32,
@@ -142,7 +144,7 @@ impl Div<f32> for Vec2 {
 }
 
 /// Axis-aligned bounding rectangle in scene space.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Rect {
     pub min: Vec2,
     pub max: Vec2,
@@ -189,7 +191,7 @@ impl Rect {
 }
 
 /// RGBA8 color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -220,7 +222,7 @@ impl Color {
 }
 
 /// Dash pattern for stroked vector elements.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LineStyle {
     #[default]
     Solid,
@@ -230,7 +232,7 @@ pub enum LineStyle {
 }
 
 /// Endpoint decoration for arrows, dimensions, and coordinate axes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ArrowHeadStyle {
     None,
     #[default]
@@ -242,7 +244,7 @@ pub enum ArrowHeadStyle {
 }
 
 /// Stroke appearance for vector geometry.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StrokeStyle {
     pub color: Color,
     pub width: f32,
@@ -260,7 +262,7 @@ impl Default for StrokeStyle {
 }
 
 /// Measurement mode for dimension callouts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DimensionMode {
     #[default]
     Aligned,
@@ -271,19 +273,20 @@ pub enum DimensionMode {
 }
 
 /// Captured screen snippet image element.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnipImageElement {
     pub pos: Vec2,
     pub size: Vec2,
     pub width_px: u32,
     pub height_px: u32,
+    #[serde(with = "serde_arc_bytes")]
     pub rgba: Arc<Vec<u8>>,
     pub opacity: f32,
     pub lock_aspect: bool,
 }
 
 /// Straight line segment element.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LineElement {
     pub start: Vec2,
     pub end: Vec2,
@@ -291,7 +294,7 @@ pub struct LineElement {
 }
 
 /// Straight or quadratic-curved arrow element.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArrowElement {
     pub start: Vec2,
     pub end: Vec2,
@@ -303,7 +306,7 @@ pub struct ArrowElement {
 }
 
 /// Cubic Bézier curve element.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CurveElement {
     pub start: Vec2,
     pub ctrl1: Vec2,
@@ -313,7 +316,7 @@ pub struct CurveElement {
 }
 
 /// Axis-aligned ellipse or circle element.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EllipseElement {
     pub center: Vec2,
     pub radii: Vec2,
@@ -322,7 +325,7 @@ pub struct EllipseElement {
 }
 
 /// Text annotation element with optional background pill.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextElement {
     pub pos: Vec2,
     pub text: String,
@@ -333,7 +336,7 @@ pub struct TextElement {
 }
 
 /// CAD-style dimension or leader callout element.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DimensionElement {
     pub mode: DimensionMode,
     pub p1: Vec2,
@@ -349,7 +352,7 @@ pub struct DimensionElement {
 }
 
 /// Rotatable 2D/3D coordinate system axes element.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoordSystemElement {
     pub origin: Vec2,
     pub angle_rad: f32,
@@ -370,7 +373,7 @@ pub struct CoordSystemElement {
 }
 
 /// Variant payload for any element in the scene graph.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ElementKind {
     SnipImage(SnipImageElement),
     Line(LineElement),
@@ -416,7 +419,7 @@ pub struct Handle {
 }
 
 /// Scene graph node with visibility, locking, and geometry/styling data.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Element {
     pub id: u64,
     pub name: String,
@@ -890,7 +893,7 @@ impl Element {
 }
 
 /// Ordered layer of scene elements (rendered bottom-to-top).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub id: u64,
     pub name: String,
@@ -900,7 +903,7 @@ pub struct Layer {
 }
 
 /// Retained-mode vector scene graph containing layers, elements, and canvas settings.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub layers: Vec<Layer>,
     pub active_layer_id: u64,
@@ -1078,6 +1081,145 @@ impl Scene {
         }
         self.layers.swap(pos, pos - 1);
         true
+    }
+
+    /// Moves a layer to `target_index` (clamped to valid range). Returns `true` if moved.
+    pub fn move_layer_to(&mut self, layer_id: u64, target_index: usize) -> bool {
+        let Some(pos) = self.layers.iter().position(|l| l.id == layer_id) else {
+            return false;
+        };
+        let target = target_index.min(self.layers.len() - 1);
+        if pos == target {
+            return false;
+        }
+        let layer = self.layers.remove(pos);
+        self.layers.insert(target, layer);
+        true
+    }
+
+    /// Moves `element_id` from its current layer onto the top of `target_layer_id`.
+    /// Returns `true` if moved.
+    pub fn move_element_to_layer(&mut self, element_id: u64, target_layer_id: u64) -> bool {
+        if !self.layers.iter().any(|l| l.id == target_layer_id) {
+            return false;
+        }
+        let mut found: Option<(usize, usize)> = None;
+        for (li, layer) in self.layers.iter().enumerate() {
+            if let Some(ei) = layer.elements.iter().position(|e| e.id == element_id) {
+                if layer.id == target_layer_id {
+                    return false;
+                }
+                found = Some((li, ei));
+                break;
+            }
+        }
+        let Some((src_li, src_ei)) = found else {
+            return false;
+        };
+        let el = self.layers[src_li].elements.remove(src_ei);
+        if let Some(target_layer) = self.layers.iter_mut().find(|l| l.id == target_layer_id) {
+            target_layer.elements.push(el);
+            return true;
+        }
+        false
+    }
+}
+
+/// Base64 serde helper for `Arc<Vec<u8>>` pixel buffers.
+mod serde_arc_bytes {
+    use std::sync::Arc;
+
+    use serde::{de, Deserializer, Serializer};
+
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn serialize<S>(bytes: &Arc<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&encode_base64(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s: String = serde::Deserialize::deserialize(deserializer)?;
+        decode_base64(&s)
+            .map(Arc::new)
+            .map_err(de::Error::custom)
+    }
+
+    fn encode_base64(data: &[u8]) -> String {
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+        let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        if cleaned.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !cleaned.len().is_multiple_of(4) {
+            return Err("Invalid base64 length".to_string());
+        }
+        let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+        for chunk in cleaned.chunks_exact(4) {
+            let mut vals = [0u32; 4];
+            let mut pad = 0usize;
+            for (i, &b) in chunk.iter().enumerate() {
+                if b == b'=' {
+                    if i < 2 || (i == 2 && chunk[3] != b'=') {
+                        return Err("Invalid base64 padding".to_string());
+                    }
+                    pad += 1;
+                    vals[i] = 0;
+                } else {
+                    if pad > 0 {
+                        return Err("Unexpected character after base64 padding".to_string());
+                    }
+                    vals[i] = decode_b64_char(b)? as u32;
+                }
+            }
+            let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+            out.push(((n >> 16) & 0xFF) as u8);
+            if pad < 2 {
+                out.push(((n >> 8) & 0xFF) as u8);
+            }
+            if pad < 1 {
+                out.push((n & 0xFF) as u8);
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_b64_char(b: u8) -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("Invalid base64 byte: {b}")),
+        }
     }
 }
 
@@ -1802,5 +1944,60 @@ mod tests {
         } else {
             panic!("expected CoordSystem");
         }
+    }
+
+    #[test]
+    fn move_layer_to_reorders_layers_and_clamps_index() {
+        let mut scene = Scene::new();
+        let l1 = scene.active_layer_id;
+        let l2 = scene.add_layer("Layer 2");
+        let l3 = scene.add_layer("Layer 3");
+        assert_eq!(
+            scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![l1, l2, l3]
+        );
+
+        assert!(scene.move_layer_to(l3, 0));
+        assert_eq!(
+            scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![l3, l1, l2]
+        );
+
+        // Same index returns false.
+        assert!(!scene.move_layer_to(l3, 0));
+        // Unknown layer returns false.
+        assert!(!scene.move_layer_to(999, 1));
+        // Out-of-bounds target index clamps to top.
+        assert!(scene.move_layer_to(l3, 99));
+        assert_eq!(
+            scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![l1, l2, l3]
+        );
+    }
+
+    #[test]
+    fn move_element_to_layer_transfers_element_safely() {
+        let mut scene = Scene::new();
+        let l1 = scene.active_layer_id;
+        let el_id = scene.add_element(
+            "Line",
+            ElementKind::Line(LineElement {
+                start: Vec2::ZERO,
+                end: Vec2::new(10.0, 10.0),
+                stroke: StrokeStyle::default(),
+            }),
+        );
+        let l2 = scene.add_layer("Layer 2");
+
+        // Moving to same layer or missing layer returns false without deleting element.
+        assert!(!scene.move_element_to_layer(el_id, l1));
+        assert!(!scene.move_element_to_layer(el_id, 999));
+        assert!(scene.find_element(el_id).is_some());
+
+        // Move from l1 -> l2.
+        assert!(scene.move_element_to_layer(el_id, l2));
+        assert!(scene.layers[0].elements.is_empty());
+        assert_eq!(scene.layers[1].elements.len(), 1);
+        assert_eq!(scene.layers[1].elements[0].id, el_id);
     }
 }
