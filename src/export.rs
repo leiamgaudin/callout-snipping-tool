@@ -131,6 +131,14 @@ fn required_element_scale(el: &Element, config: &ExportConfig) -> f32 {
                 s = s.max(config.target_min_font_px / cs.font_size);
             }
         }
+        ElementKind::LabeledArrow(la) => {
+            if la.stroke.width > 0.0 {
+                s = s.max(config.target_min_stroke_px / la.stroke.width);
+            }
+            if la.font_size > 0.0 {
+                s = s.max(config.target_min_font_px / la.font_size);
+            }
+        }
         ElementKind::SnipImage(_) => {}
     }
     s
@@ -284,6 +292,43 @@ fn render_element(
         }
         ElementKind::CoordSystem(cs) => {
             render_coord_system(pixmap, cs, origin, scale, xform);
+        }
+        ElementKind::LabeledArrow(la) => {
+            let (shaft_start, shaft_end) = trim_segment_for_heads(
+                la.target,
+                la.label_pos,
+                la.head_style,
+                ArrowHeadStyle::None,
+                la.head_size,
+            );
+            let cap = if la.head_style != ArrowHeadStyle::None {
+                LineCap::Butt
+            } else {
+                LineCap::Round
+            };
+            draw_segment_with_cap(pixmap, shaft_start, shaft_end, &la.stroke, cap, xform);
+            let dir = (la.target - la.label_pos).normalized();
+            draw_arrowhead(
+                pixmap,
+                la.target,
+                dir,
+                la.head_style,
+                la.head_size,
+                &la.stroke,
+                xform,
+            );
+            draw_centered_label_with_bg(
+                pixmap,
+                &la.text,
+                la.label_pos,
+                la.font_size,
+                la.text_color,
+                la.bg_color,
+                la.padding,
+                origin,
+                scale,
+                xform,
+            );
         }
     }
     Ok(())
@@ -842,6 +887,23 @@ fn draw_arrowhead(
                 xform,
             );
         }
+        ArrowHeadStyle::Square => {
+            let half_s = size * 0.375;
+            let c0 = tip + dir * half_s + perp * half_s;
+            let c1 = tip + dir * half_s - perp * half_s;
+            let c2 = tip - dir * half_s - perp * half_s;
+            let c3 = tip - dir * half_s + perp * half_s;
+            let mut pb = PathBuilder::new();
+            pb.move_to(c0.x, c0.y);
+            pb.line_to(c1.x, c1.y);
+            pb.line_to(c2.x, c2.y);
+            pb.line_to(c3.x, c3.y);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let paint = paint_from_color(stroke.color);
+                pixmap.fill_path(&path, &paint, FillRule::Winding, xform, None);
+            }
+        }
     }
 }
 
@@ -983,6 +1045,33 @@ fn draw_centered_label(
     scale: f32,
     xform: Transform,
 ) {
+    draw_centered_label_with_bg(
+        pixmap,
+        text,
+        center,
+        font_size,
+        color,
+        Some(Color::rgba(255, 255, 255, 210)),
+        2.0,
+        origin,
+        scale,
+        xform,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_centered_label_with_bg(
+    pixmap: &mut Pixmap,
+    text: &str,
+    center: Vec2,
+    font_size: f32,
+    color: Color,
+    bg_color: Option<Color>,
+    padding: f32,
+    origin: Vec2,
+    scale: f32,
+    xform: Transform,
+) {
     if text.is_empty() {
         return;
     }
@@ -999,8 +1088,8 @@ fn draw_centered_label(
         top_left,
         font_size,
         color,
-        Some(Color::rgba(255, 255, 255, 210)),
-        2.0,
+        bg_color,
+        padding,
         origin,
         scale,
         xform,

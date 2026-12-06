@@ -7,8 +7,8 @@ use egui::{Color32, ColorImage, FontId, Pos2, Rounding, Sense, Stroke, TextureHa
 use crate::model::{
     arrowhead_trim, coord_axes_dirs, coord_z_dir, trim_segment_for_heads, ArrowElement,
     ArrowHeadStyle, Color, CoordSystemElement, CurveElement, DimensionElement, DimensionMode,
-    Element, ElementKind, EllipseElement, HandleId, LineElement, LineStyle, Rect, RectElement,
-    Scene, StrokeStyle, TextElement, Vec2,
+    Element, ElementKind, EllipseElement, HandleId, LabeledArrowElement, LineElement, LineStyle,
+    Rect, RectElement, Scene, StrokeStyle, TextElement, Vec2,
 };
 
 /// Active canvas editing/drawing tool.
@@ -17,6 +17,7 @@ pub enum Tool {
     #[default]
     Select,
     Arrow,
+    LabeledArrow,
     Line,
     Curve,
     Ellipse,
@@ -27,9 +28,10 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Select,
         Self::Arrow,
+        Self::LabeledArrow,
         Self::Line,
         Self::Curve,
         Self::Ellipse,
@@ -43,6 +45,7 @@ impl Tool {
         match self {
             Self::Select => "Select",
             Self::Arrow => "Arrow",
+            Self::LabeledArrow => "Labeled Arrow",
             Self::Line => "Line",
             Self::Curve => "Curve",
             Self::Ellipse => "Ellipse",
@@ -552,6 +555,21 @@ fn build_element_from_drag(
                 head_size: defaults.head_size,
             }),
         ),
+        Tool::LabeledArrow => (
+            "Labeled Arrow",
+            ElementKind::LabeledArrow(LabeledArrowElement {
+                target: start,
+                label_pos: end,
+                text: "Label".to_string(),
+                stroke: defaults.stroke,
+                head_style: defaults.end_head,
+                head_size: defaults.head_size,
+                font_size: defaults.font_size,
+                text_color: defaults.stroke.color,
+                bg_color: defaults.fill.or(Some(Color::rgba(255, 255, 255, 220))),
+                padding: 4.0,
+            }),
+        ),
         Tool::Curve => {
             let delta = end - start;
             let perp = delta.perp().normalized() * (delta.length() * 0.25);
@@ -793,6 +811,47 @@ fn render_element_egui(
         }
         ElementKind::CoordSystem(cs) => {
             render_coord_system_egui(painter, cs, vp, canvas_rect);
+        }
+        ElementKind::LabeledArrow(la) => {
+            let (shaft_start, shaft_end) = trim_segment_for_heads(
+                la.target,
+                la.label_pos,
+                la.head_style,
+                ArrowHeadStyle::None,
+                la.head_size,
+            );
+            draw_styled_polyline(
+                painter,
+                &[
+                    vp.world_to_screen(shaft_start, canvas_rect),
+                    vp.world_to_screen(shaft_end, canvas_rect),
+                ],
+                &la.stroke,
+                vp.zoom,
+            );
+            let dir = (la.target - la.label_pos).normalized();
+            draw_arrowhead(
+                painter,
+                la.target,
+                dir,
+                la.head_style,
+                la.head_size,
+                &la.stroke,
+                vp,
+                canvas_rect,
+            );
+            draw_text_egui(
+                painter,
+                &la.text,
+                la.label_pos,
+                la.font_size,
+                la.text_color,
+                la.bg_color,
+                la.padding,
+                vp,
+                canvas_rect,
+                egui::Align2::CENTER_CENTER,
+            );
         }
     }
 }
@@ -1342,6 +1401,18 @@ pub fn draw_arrowhead(
             let b1 = vp.world_to_screen(tip_world + perp * half_w, canvas_rect);
             painter.line_segment([b0, b1], stroke);
         }
+        ArrowHeadStyle::Square => {
+            let half_s = size_world * 0.375;
+            let c0 = vp.world_to_screen(tip_world + dir * half_s + perp * half_s, canvas_rect);
+            let c1 = vp.world_to_screen(tip_world + dir * half_s - perp * half_s, canvas_rect);
+            let c2 = vp.world_to_screen(tip_world - dir * half_s - perp * half_s, canvas_rect);
+            let c3 = vp.world_to_screen(tip_world - dir * half_s + perp * half_s, canvas_rect);
+            painter.add(PathShape::convex_polygon(
+                vec![c0, c1, c2, c3],
+                color,
+                Stroke::NONE,
+            ));
+        }
     }
 }
 
@@ -1460,9 +1531,12 @@ fn apply_creation_snap(tool: Tool, start: Vec2, target: Vec2, shift_held: bool) 
         return target;
     }
     match tool {
-        Tool::Line | Tool::Arrow | Tool::Curve | Tool::Dimension | Tool::CoordSystem => {
-            snap_point_to_angle(start, target, 15.0)
-        }
+        Tool::Line
+        | Tool::Arrow
+        | Tool::LabeledArrow
+        | Tool::Curve
+        | Tool::Dimension
+        | Tool::CoordSystem => snap_point_to_angle(start, target, 15.0),
         Tool::Ellipse | Tool::Rect => snap_point_to_square(start, target, 0.0),
         Tool::Select | Tool::Text => target,
     }
@@ -1481,6 +1555,11 @@ fn apply_handle_snap(el: &Element, handle_id: HandleId, target: Vec2, shift_held
         ElementKind::Arrow(a) => match handle_id {
             HandleId::Start => snap_point_to_angle(a.end, target, 15.0),
             HandleId::End => snap_point_to_angle(a.start, target, 15.0),
+            _ => target,
+        },
+        ElementKind::LabeledArrow(la) => match handle_id {
+            HandleId::Start => snap_point_to_angle(la.label_pos, target, 15.0),
+            HandleId::End => snap_point_to_angle(la.target, target, 15.0),
             _ => target,
         },
         ElementKind::Dimension(d) => match handle_id {

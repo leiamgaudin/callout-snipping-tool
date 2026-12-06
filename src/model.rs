@@ -241,6 +241,7 @@ pub enum ArrowHeadStyle {
     Vee,
     Dot,
     Bar,
+    Square,
 }
 
 /// Stroke appearance for vector geometry.
@@ -362,6 +363,21 @@ pub struct DimensionElement {
     pub text_color: Color,
 }
 
+/// Arrow with an arrowhead on `target` and an editable text label centered at `label_pos`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LabeledArrowElement {
+    pub target: Vec2,
+    pub label_pos: Vec2,
+    pub text: String,
+    pub stroke: StrokeStyle,
+    pub head_style: ArrowHeadStyle,
+    pub head_size: f32,
+    pub font_size: f32,
+    pub text_color: Color,
+    pub bg_color: Option<Color>,
+    pub padding: f32,
+}
+
 /// Rotatable 2D/3D coordinate system axes element.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoordSystemElement {
@@ -395,6 +411,7 @@ pub enum ElementKind {
     Text(TextElement),
     Dimension(DimensionElement),
     CoordSystem(CoordSystemElement),
+    LabeledArrow(LabeledArrowElement),
 }
 
 /// Identifier for interactive control handles on an element.
@@ -477,6 +494,17 @@ impl Element {
             ElementKind::Text(t) => text_bounding_box(t),
             ElementKind::Dimension(d) => dimension_bounding_box(d),
             ElementKind::CoordSystem(cs) => coord_system_bounding_box(cs),
+            ElementKind::LabeledArrow(la) => {
+                let head_pad = if la.head_style != ArrowHeadStyle::None {
+                    la.head_size
+                } else {
+                    0.0
+                };
+                let pad = (la.stroke.width * 0.5).max(head_pad);
+                Rect::from_points(la.target, la.label_pos)
+                    .expand(pad)
+                    .union(&labeled_arrow_text_rect(la))
+            }
         }
     }
 
@@ -523,6 +551,19 @@ impl Element {
                 }
                 min_positive(&features)
             }
+            ElementKind::LabeledArrow(la) => {
+                let head = if la.head_style != ArrowHeadStyle::None {
+                    la.head_size
+                } else {
+                    0.0
+                };
+                min_positive(&[
+                    la.stroke.width,
+                    head,
+                    la.font_size * 0.5,
+                    la.target.distance(la.label_pos),
+                ])
+            }
         }
     }
 
@@ -555,6 +596,10 @@ impl Element {
                 d.p2 += delta;
             }
             ElementKind::CoordSystem(cs) => cs.origin += delta,
+            ElementKind::LabeledArrow(la) => {
+                la.target += delta;
+                la.label_pos += delta;
+            }
         }
     }
 
@@ -594,6 +639,13 @@ impl Element {
             ElementKind::Text(t) => text_bounding_box(t).expand(tol).contains(pt),
             ElementKind::Dimension(d) => hit_test_dimension(d, pt, tol),
             ElementKind::CoordSystem(cs) => hit_test_coord_system(cs, pt, tol),
+            ElementKind::LabeledArrow(la) => {
+                let shaft_hit = dist_point_to_segment(pt, la.target, la.label_pos)
+                    <= tol + la.stroke.width * 0.5;
+                let head_hit = la.head_style != ArrowHeadStyle::None
+                    && pt.distance(la.target) <= tol + la.head_size * 0.5;
+                shaft_hit || head_hit || labeled_arrow_text_rect(la).expand(tol).contains(pt)
+            }
         }
     }
 
@@ -736,6 +788,18 @@ impl Element {
                 }
                 handles
             }
+            ElementKind::LabeledArrow(la) => vec![
+                Handle {
+                    id: HandleId::Start,
+                    pos: la.target,
+                    label: "Target",
+                },
+                Handle {
+                    id: HandleId::End,
+                    pos: la.label_pos,
+                    label: "Label",
+                },
+            ],
         }
     }
 
@@ -876,6 +940,16 @@ impl Element {
                         cs.angle_rad = new_angle;
                         cs.z_angle_rad += delta;
                     }
+                }
+                _ => {}
+            },
+            ElementKind::LabeledArrow(la) => match id {
+                HandleId::Start => la.target = new_pos,
+                HandleId::End => la.label_pos = new_pos,
+                HandleId::Move => {
+                    let delta = new_pos - (la.target + la.label_pos) * 0.5;
+                    la.target += delta;
+                    la.label_pos += delta;
                 }
                 _ => {}
             },
@@ -1336,19 +1410,31 @@ fn approx_char_width_factor(ch: char) -> f32 {
     }
 }
 
-fn text_bounding_box(t: &TextElement) -> Rect {
+fn text_dimensions(text: &str, font_size: f32) -> (f32, f32) {
     let mut lines = 0usize;
     let mut max_width_units = 0.0_f32;
-    for line in t.text.split('\n') {
+    for line in text.split('\n') {
         lines += 1;
         let line_units: f32 = line.chars().map(approx_char_width_factor).sum();
         max_width_units = max_width_units.max(line_units);
     }
     let lines = lines.max(1) as f32;
-    let w = max_width_units.max(0.5) * t.font_size;
-    let h = lines * t.font_size * 1.22;
+    let w = max_width_units.max(0.5) * font_size;
+    let h = lines * font_size * 1.22;
+    (w, h)
+}
+
+fn text_bounding_box(t: &TextElement) -> Rect {
+    let (w, h) = text_dimensions(&t.text, t.font_size);
     let pad = t.padding.max(0.0);
     Rect::from_points(t.pos - Vec2::new(pad, pad), t.pos + Vec2::new(w + pad, h + pad))
+}
+
+fn labeled_arrow_text_rect(la: &LabeledArrowElement) -> Rect {
+    let (w, h) = text_dimensions(&la.text, la.font_size);
+    let pad = la.padding.max(0.0);
+    let half = Vec2::new(w * 0.5 + pad, h * 0.5 + pad);
+    Rect::from_points(la.label_pos - half, la.label_pos + half)
 }
 
 struct DimensionGeometry {
@@ -1470,6 +1556,7 @@ pub fn arrowhead_trim(head: ArrowHeadStyle, head_size: f32) -> f32 {
         ArrowHeadStyle::TriangleOpen | ArrowHeadStyle::Vee => head_size * 0.95,
         ArrowHeadStyle::Dot => head_size * 0.25,
         ArrowHeadStyle::Bar => 0.0,
+        ArrowHeadStyle::Square => head_size * 0.4,
     }
 }
 
@@ -2123,6 +2210,52 @@ mod tests {
             // SW was (30, 100) -> clamped size (4, 4), pos = (30, 96).
             assert_eq!(r.size, Vec2::new(4.0, 4.0));
             assert_eq!(r.pos, Vec2::new(30.0, 96.0));
+        }
+    }
+
+    #[test]
+    fn labeled_arrow_handles_hit_test_and_square_trim() {
+        assert!((arrowhead_trim(ArrowHeadStyle::Square, 10.0) - 4.0).abs() < 1e-4);
+
+        let mut la = Element {
+            id: 30,
+            name: "Labeled Arrow".into(),
+            visible: true,
+            locked: false,
+            kind: ElementKind::LabeledArrow(LabeledArrowElement {
+                target: Vec2::new(10.0, 20.0),
+                label_pos: Vec2::new(110.0, 20.0),
+                text: "Callout".into(),
+                stroke: StrokeStyle::default(),
+                head_style: ArrowHeadStyle::Square,
+                head_size: 10.0,
+                font_size: 16.0,
+                text_color: Color::BLACK,
+                bg_color: Some(Color::WHITE),
+                padding: 4.0,
+            }),
+        };
+
+        let handles = la.handles();
+        assert_eq!(handles.len(), 2);
+        assert_eq!(handles[0].id, HandleId::Start);
+        assert_eq!(handles[0].pos, Vec2::new(10.0, 20.0));
+        assert_eq!(handles[1].id, HandleId::End);
+        assert_eq!(handles[1].pos, Vec2::new(110.0, 20.0));
+
+        // Hits shaft midpoint and label box, misses far away.
+        assert!(la.hit_test(Vec2::new(60.0, 20.0), 2.0));
+        assert!(la.hit_test(Vec2::new(115.0, 22.0), 1.0));
+        assert!(!la.hit_test(Vec2::new(60.0, 80.0), 2.0));
+
+        // Move handles.
+        la.move_handle(HandleId::Start, Vec2::new(30.0, 40.0));
+        la.move_handle(HandleId::End, Vec2::new(150.0, 80.0));
+        if let ElementKind::LabeledArrow(inner) = &la.kind {
+            assert_eq!(inner.target, Vec2::new(30.0, 40.0));
+            assert_eq!(inner.label_pos, Vec2::new(150.0, 80.0));
+        } else {
+            panic!("expected LabeledArrow");
         }
     }
 }

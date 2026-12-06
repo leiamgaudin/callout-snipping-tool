@@ -476,6 +476,10 @@ impl CalloutApp {
             && ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::R))
         {
             self.active_tool = Tool::Rect;
+        } else if !wants_kb
+            && ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::K))
+        {
+            self.active_tool = Tool::LabeledArrow;
         }
     }
 
@@ -1177,6 +1181,26 @@ impl CalloutApp {
                             ui.add(egui::Slider::new(&mut cs.head_size, 4.0..=28.0).text("Head Size"));
                             ui.add(egui::Slider::new(&mut cs.font_size, 8.0..=64.0).text("Font Size"));
                         }
+                        ElementKind::LabeledArrow(la) => {
+                            ui.label("Text:");
+                            ui.text_edit_multiline(&mut la.text);
+                            ui.add(
+                                egui::Slider::new(&mut la.font_size, 8.0..=96.0).text("Font Size"),
+                            );
+                            edit_color_row(ui, "Text Color", &mut la.text_color);
+                            edit_optional_color(
+                                ui,
+                                "Background",
+                                &mut la.bg_color,
+                                Color::rgba(255, 255, 255, 220),
+                            );
+                            ui.add(egui::Slider::new(&mut la.padding, 0.0..=24.0).text("Padding"));
+                            edit_arrowhead_combo(ui, "Head Style", &mut la.head_style, "la_head");
+                            ui.add(
+                                egui::Slider::new(&mut la.head_size, 4.0..=36.0).text("Head Size"),
+                            );
+                            edit_stroke_style(ui, &mut la.stroke, "la_stroke");
+                        }
                     }
                 });
 
@@ -1456,6 +1480,7 @@ fn edit_arrowhead_combo(
                     ArrowHeadStyle::Vee,
                     ArrowHeadStyle::Dot,
                     ArrowHeadStyle::Bar,
+                    ArrowHeadStyle::Square,
                 ] {
                     ui.selectable_value(head, st, format!("{st:?}"));
                 }
