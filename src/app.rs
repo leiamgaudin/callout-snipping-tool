@@ -7,7 +7,7 @@ use egui::{
     ViewportCommand,
 };
 
-use crate::canvas::{from_color32, show_canvas, to_color32, CanvasState, Tool, ToolDefaults};
+use crate::canvas::{show_canvas, CanvasState, Tool, ToolDefaults};
 use crate::export::{
     calculate_auto_scale, copy_scene_to_clipboard, default_save_dir, save_scene_png, ExportConfig,
 };
@@ -1377,9 +1377,9 @@ enum LayerAction {
 fn edit_color_row(ui: &mut egui::Ui, label: &str, color: &mut Color) {
     ui.horizontal(|ui| {
         ui.label(label);
-        let mut c32 = to_color32(*color);
-        if ui.color_edit_button_srgba(&mut c32).changed() {
-            *color = from_color32(c32);
+        let mut srgba = [color.r, color.g, color.b, color.a];
+        if ui.color_edit_button_srgba_unmultiplied(&mut srgba).changed() {
+            *color = Color::rgba(srgba[0], srgba[1], srgba[2], srgba[3]);
         }
     });
 }
@@ -1396,9 +1396,9 @@ fn edit_optional_color(
             *color = if enabled { Some(default_val) } else { None };
         }
         if let Some(c) = color {
-            let mut c32 = to_color32(*c);
-            if ui.color_edit_button_srgba(&mut c32).changed() {
-                *c = from_color32(c32);
+            let mut srgba = [c.r, c.g, c.b, c.a];
+            if ui.color_edit_button_srgba_unmultiplied(&mut srgba).changed() {
+                *c = Color::rgba(srgba[0], srgba[1], srgba[2], srgba[3]);
             }
         }
     });
