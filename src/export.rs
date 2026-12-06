@@ -10,8 +10,9 @@ use tiny_skia::{
 };
 
 use crate::model::{
-    coord_axes_dirs, ArrowElement, ArrowHeadStyle, Color, CoordSystemElement, DimensionElement,
-    DimensionMode, Element, ElementKind, LineStyle, Scene, StrokeStyle, Vec2,
+    arrowhead_trim, coord_axes_dirs, coord_z_dir, trim_segment_for_heads, ArrowElement,
+    ArrowHeadStyle, Color, CoordSystemElement, DimensionElement, DimensionMode, Element,
+    ElementKind, LineStyle, Scene, StrokeStyle, Vec2,
 };
 
 /// Configuration controlling auto-resolution scaling and output bounds for PNG/clipboard export.
@@ -273,16 +274,6 @@ fn render_element(
 }
 
 fn render_arrow(pixmap: &mut Pixmap, a: &ArrowElement, xform: Transform) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(a.start.x, a.start.y);
-    match a.control {
-        Some(ctrl) => pb.quad_to(ctrl.x, ctrl.y, a.end.x, a.end.y),
-        None => pb.line_to(a.end.x, a.end.y),
-    }
-    if let Some(path) = pb.finish() {
-        stroke_path(pixmap, &path, &a.stroke, xform);
-    }
-
     let start_dir = match a.control {
         Some(ctrl) if a.start.distance(ctrl) > 1e-3 => (a.start - ctrl).normalized(),
         _ => (a.start - a.end).normalized(),
@@ -291,6 +282,34 @@ fn render_arrow(pixmap: &mut Pixmap, a: &ArrowElement, xform: Transform) {
         Some(ctrl) if a.end.distance(ctrl) > 1e-3 => (a.end - ctrl).normalized(),
         _ => (a.end - a.start).normalized(),
     };
+
+    let trim_s = arrowhead_trim(a.start_head, a.head_size);
+    let trim_e = arrowhead_trim(a.end_head, a.head_size);
+    let has_head = a.start_head != ArrowHeadStyle::None || a.end_head != ArrowHeadStyle::None;
+    let cap = if has_head { LineCap::Butt } else { LineCap::Round };
+
+    let mut pb = PathBuilder::new();
+    match a.control {
+        Some(ctrl) => {
+            let approx_len = a.start.distance(ctrl) + ctrl.distance(a.end);
+            let (shaft_start, shaft_end) = if approx_len > trim_s + trim_e + 2.0 {
+                (a.start - start_dir * trim_s, a.end - end_dir * trim_e)
+            } else {
+                (a.start, a.end)
+            };
+            pb.move_to(shaft_start.x, shaft_start.y);
+            pb.quad_to(ctrl.x, ctrl.y, shaft_end.x, shaft_end.y);
+        }
+        None => {
+            let (shaft_start, shaft_end) =
+                trim_segment_for_heads(a.start, a.end, a.start_head, a.end_head, a.head_size);
+            pb.move_to(shaft_start.x, shaft_start.y);
+            pb.line_to(shaft_end.x, shaft_end.y);
+        }
+    }
+    if let Some(path) = pb.finish() {
+        stroke_path_with_cap(pixmap, &path, &a.stroke, cap, xform);
+    }
 
     draw_arrowhead(
         pixmap,
@@ -420,7 +439,19 @@ fn render_dimension(
         DimensionMode::LeaderCallout => {
             let shelf = if d.offset.abs() > 1.0 { d.offset } else { 40.0 };
             let shelf_end = d.p2 + Vec2::new(shelf, 0.0);
-            draw_segment(pixmap, d.p1, d.p2, &d.stroke, xform);
+            let (leader_start, leader_end) = trim_segment_for_heads(
+                d.p1,
+                d.p2,
+                d.head_style,
+                ArrowHeadStyle::None,
+                d.head_size,
+            );
+            let cap = if d.head_style != ArrowHeadStyle::None {
+                LineCap::Butt
+            } else {
+                LineCap::Round
+            };
+            draw_segment_with_cap(pixmap, leader_start, leader_end, &d.stroke, cap, xform);
             draw_segment(pixmap, d.p2, shelf_end, &d.stroke, xform);
             let tip_dir = (d.p1 - d.p2).normalized();
             draw_arrowhead(
@@ -457,8 +488,28 @@ fn render_coord_system(
     let x_tip = cs.origin + x_dir * cs.x_len;
     let y_tip = cs.origin + y_dir * cs.y_len;
 
-    draw_segment(pixmap, cs.origin, x_tip, &cs.stroke, xform);
-    draw_segment(pixmap, cs.origin, y_tip, &cs.stroke, xform);
+    let cap = if cs.head_style != ArrowHeadStyle::None {
+        LineCap::Butt
+    } else {
+        LineCap::Round
+    };
+
+    let (xo, xt_trim) = trim_segment_for_heads(
+        cs.origin,
+        x_tip,
+        ArrowHeadStyle::None,
+        cs.head_style,
+        cs.head_size,
+    );
+    let (yo, yt_trim) = trim_segment_for_heads(
+        cs.origin,
+        y_tip,
+        ArrowHeadStyle::None,
+        cs.head_style,
+        cs.head_size,
+    );
+    draw_segment_with_cap(pixmap, xo, xt_trim, &cs.stroke, cap, xform);
+    draw_segment_with_cap(pixmap, yo, yt_trim, &cs.stroke, cap, xform);
     draw_arrowhead(
         pixmap,
         x_tip,
@@ -477,6 +528,40 @@ fn render_coord_system(
         &cs.stroke,
         xform,
     );
+
+    let color = cs.stroke.color;
+
+    if cs.show_z {
+        let z_dir = coord_z_dir(cs.z_angle_rad);
+        let z_tip = cs.origin + z_dir * cs.z_len;
+        let (zo, zt_trim) = trim_segment_for_heads(
+            cs.origin,
+            z_tip,
+            ArrowHeadStyle::None,
+            cs.head_style,
+            cs.head_size,
+        );
+        draw_segment_with_cap(pixmap, zo, zt_trim, &cs.stroke, cap, xform);
+        draw_arrowhead(
+            pixmap,
+            z_tip,
+            z_dir,
+            cs.head_style,
+            cs.head_size,
+            &cs.stroke,
+            xform,
+        );
+        draw_centered_label(
+            pixmap,
+            &cs.z_label,
+            z_tip + z_dir * (cs.font_size * 0.8),
+            cs.font_size,
+            color,
+            origin,
+            scale,
+            xform,
+        );
+    }
 
     if cs.show_grid_ticks {
         let tick_stroke = StrokeStyle {
@@ -508,9 +593,22 @@ fn render_coord_system(
             &tick_stroke,
             xform,
         );
+        if cs.show_z {
+            let z_dir = coord_z_dir(cs.z_angle_rad);
+            draw_axis_ticks(
+                pixmap,
+                cs.origin,
+                z_dir,
+                z_dir.perp(),
+                cs.z_len,
+                step,
+                tick_half,
+                &tick_stroke,
+                xform,
+            );
+        }
     }
 
-    let color = cs.stroke.color;
     draw_centered_label(
         pixmap,
         &cs.x_label,
@@ -576,11 +674,22 @@ fn draw_segment(
     stroke: &StrokeStyle,
     xform: Transform,
 ) {
+    draw_segment_with_cap(pixmap, a, b, stroke, LineCap::Round, xform);
+}
+
+fn draw_segment_with_cap(
+    pixmap: &mut Pixmap,
+    a: Vec2,
+    b: Vec2,
+    stroke: &StrokeStyle,
+    line_cap: LineCap,
+    xform: Transform,
+) {
     let mut pb = PathBuilder::new();
     pb.move_to(a.x, a.y);
     pb.line_to(b.x, b.y);
     if let Some(path) = pb.finish() {
-        stroke_path(pixmap, &path, stroke, xform);
+        stroke_path_with_cap(pixmap, &path, stroke, line_cap, xform);
     }
 }
 
@@ -593,7 +702,13 @@ fn draw_double_arrow_segment(
     head_size: f32,
     xform: Transform,
 ) {
-    draw_segment(pixmap, a, b, stroke, xform);
+    let (sa, sb) = trim_segment_for_heads(a, b, head_style, head_style, head_size);
+    let cap = if head_style != ArrowHeadStyle::None {
+        LineCap::Butt
+    } else {
+        LineCap::Round
+    };
+    draw_segment_with_cap(pixmap, sa, sb, stroke, cap, xform);
     let dir = (b - a).normalized();
     if dir.length_sq() > 1e-6 {
         draw_arrowhead(pixmap, a, -dir, head_style, head_size, stroke, xform);
@@ -684,13 +799,23 @@ fn draw_arrowhead(
 }
 
 fn stroke_path(pixmap: &mut Pixmap, path: &SkiaPath, style: &StrokeStyle, xform: Transform) {
+    stroke_path_with_cap(pixmap, path, style, LineCap::Round, xform);
+}
+
+fn stroke_path_with_cap(
+    pixmap: &mut Pixmap,
+    path: &SkiaPath,
+    style: &StrokeStyle,
+    line_cap: LineCap,
+    xform: Transform,
+) {
     if style.width <= 0.0 || style.color.a == 0 {
         return;
     }
     let paint = paint_from_color(style.color);
     let mut stroke = Stroke {
         width: style.width,
-        line_cap: LineCap::Round,
+        line_cap,
         line_join: LineJoin::Round,
         ..Stroke::default()
     };

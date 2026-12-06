@@ -5,9 +5,10 @@ use egui::epaint::{CubicBezierShape, PathShape, QuadraticBezierShape};
 use egui::{Color32, ColorImage, FontId, Pos2, Rounding, Sense, Stroke, TextureHandle, TextureOptions, Ui};
 
 use crate::model::{
-    coord_axes_dirs, ArrowElement, ArrowHeadStyle, Color, CoordSystemElement, CurveElement,
-    DimensionElement, DimensionMode, Element, ElementKind, EllipseElement, HandleId, LineElement,
-    LineStyle, Rect, Scene, StrokeStyle, TextElement, Vec2,
+    arrowhead_trim, coord_axes_dirs, coord_z_dir, trim_segment_for_heads, ArrowElement,
+    ArrowHeadStyle, Color, CoordSystemElement, CurveElement, DimensionElement, DimensionMode,
+    Element, ElementKind, EllipseElement, HandleId, LineElement, LineStyle, Rect, Scene,
+    StrokeStyle, TextElement, Vec2,
 };
 
 /// Active canvas editing/drawing tool.
@@ -183,10 +184,11 @@ pub fn show_canvas(
     ctx: &egui::Context,
     scene: &mut Scene,
     state: &mut CanvasState,
-    tool: Tool,
+    active_tool: &mut Tool,
     defaults: &ToolDefaults,
     mut on_begin_mutation: impl FnMut(&Scene),
 ) {
+    let tool = *active_tool;
     let avail = ui.available_size();
     let (canvas_rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
     state.last_canvas_rect = Some(canvas_rect);
@@ -270,6 +272,7 @@ pub fn show_canvas(
                     }),
                 );
                 state.selected_id = Some(id);
+                *active_tool = Tool::Select;
             } else {
                 state.interaction = ActiveInteraction::CreatingElement {
                     tool,
@@ -351,6 +354,7 @@ pub fn show_canvas(
                             on_begin_mutation(scene);
                             let id = scene.add_element(name, kind);
                             state.selected_id = Some(id);
+                            *active_tool = Tool::Select;
                         }
                     }
                     state.interaction = ActiveInteraction::None;
@@ -588,6 +592,10 @@ fn build_element_from_drag(
                     head_size: defaults.head_size,
                     font_size: defaults.font_size,
                     show_grid_ticks: true,
+                    show_z: false,
+                    z_angle_rad: 135.0_f32.to_radians(),
+                    z_len: 90.0,
+                    z_label: "Z".to_string(),
                 }),
             )
         }
@@ -723,37 +731,6 @@ fn render_arrow_egui(
     vp: &Viewport,
     canvas_rect: egui::Rect,
 ) {
-    match a.control {
-        Some(ctrl) if a.stroke.line_style == LineStyle::Solid => {
-            let p0 = vp.world_to_screen(a.start, canvas_rect);
-            let p1 = vp.world_to_screen(ctrl, canvas_rect);
-            let p2 = vp.world_to_screen(a.end, canvas_rect);
-            let stroke = Stroke::new((a.stroke.width * vp.zoom).max(1.0), to_color32(a.stroke.color));
-            painter.add(QuadraticBezierShape::from_points_stroke(
-                [p0, p1, p2],
-                false,
-                Color32::TRANSPARENT,
-                stroke,
-            ));
-        }
-        Some(ctrl) => {
-            let pts: Vec<Pos2> = (0..=24)
-                .map(|i| {
-                    let t = i as f32 / 24.0;
-                    let u = 1.0 - t;
-                    let w = a.start * (u * u) + ctrl * (2.0 * u * t) + a.end * (t * t);
-                    vp.world_to_screen(w, canvas_rect)
-                })
-                .collect();
-            draw_styled_polyline(painter, &pts, &a.stroke, vp.zoom);
-        }
-        None => {
-            let p0 = vp.world_to_screen(a.start, canvas_rect);
-            let p1 = vp.world_to_screen(a.end, canvas_rect);
-            draw_styled_polyline(painter, &[p0, p1], &a.stroke, vp.zoom);
-        }
-    }
-
     let start_dir = match a.control {
         Some(ctrl) if a.start.distance(ctrl) > 1e-3 => (a.start - ctrl).normalized(),
         _ => (a.start - a.end).normalized(),
@@ -762,6 +739,49 @@ fn render_arrow_egui(
         Some(ctrl) if a.end.distance(ctrl) > 1e-3 => (a.end - ctrl).normalized(),
         _ => (a.end - a.start).normalized(),
     };
+
+    let trim_s = arrowhead_trim(a.start_head, a.head_size);
+    let trim_e = arrowhead_trim(a.end_head, a.head_size);
+
+    match a.control {
+        Some(ctrl) => {
+            let approx_len = a.start.distance(ctrl) + ctrl.distance(a.end);
+            let (shaft_start, shaft_end) = if approx_len > trim_s + trim_e + 2.0 {
+                (a.start - start_dir * trim_s, a.end - end_dir * trim_e)
+            } else {
+                (a.start, a.end)
+            };
+            if a.stroke.line_style == LineStyle::Solid {
+                let p0 = vp.world_to_screen(shaft_start, canvas_rect);
+                let p1 = vp.world_to_screen(ctrl, canvas_rect);
+                let p2 = vp.world_to_screen(shaft_end, canvas_rect);
+                let stroke = Stroke::new((a.stroke.width * vp.zoom).max(1.0), to_color32(a.stroke.color));
+                painter.add(QuadraticBezierShape::from_points_stroke(
+                    [p0, p1, p2],
+                    false,
+                    Color32::TRANSPARENT,
+                    stroke,
+                ));
+            } else {
+                let pts: Vec<Pos2> = (0..=24)
+                    .map(|i| {
+                        let t = i as f32 / 24.0;
+                        let u = 1.0 - t;
+                        let w = shaft_start * (u * u) + ctrl * (2.0 * u * t) + shaft_end * (t * t);
+                        vp.world_to_screen(w, canvas_rect)
+                    })
+                    .collect();
+                draw_styled_polyline(painter, &pts, &a.stroke, vp.zoom);
+            }
+        }
+        None => {
+            let (shaft_start, shaft_end) =
+                trim_segment_for_heads(a.start, a.end, a.start_head, a.end_head, a.head_size);
+            let p0 = vp.world_to_screen(shaft_start, canvas_rect);
+            let p1 = vp.world_to_screen(shaft_end, canvas_rect);
+            draw_styled_polyline(painter, &[p0, p1], &a.stroke, vp.zoom);
+        }
+    }
 
     draw_arrowhead(
         painter,
@@ -806,7 +826,8 @@ fn render_dimension_egui(
     };
 
     let draw_double = |a: Vec2, b: Vec2| {
-        draw_seg(a, b, &d.stroke);
+        let (sa, sb) = trim_segment_for_heads(a, b, d.head_style, d.head_style, d.head_size);
+        draw_seg(sa, sb, &d.stroke);
         let dir = (b - a).normalized();
         if dir.length_sq() > 1e-6 {
             draw_arrowhead(painter, a, -dir, d.head_style, d.head_size, &d.stroke, vp, canvas_rect);
@@ -907,7 +928,14 @@ fn render_dimension_egui(
         DimensionMode::LeaderCallout => {
             let shelf = if d.offset.abs() > 1.0 { d.offset } else { 40.0 };
             let shelf_end = d.p2 + Vec2::new(shelf, 0.0);
-            draw_seg(d.p1, d.p2, &d.stroke);
+            let (leader_start, leader_end) = trim_segment_for_heads(
+                d.p1,
+                d.p2,
+                d.head_style,
+                ArrowHeadStyle::None,
+                d.head_size,
+            );
+            draw_seg(leader_start, leader_end, &d.stroke);
             draw_seg(d.p2, shelf_end, &d.stroke);
             let tip_dir = (d.p1 - d.p2).normalized();
             draw_arrowhead(
@@ -946,11 +974,38 @@ fn render_coord_system_egui(
     let x_tip = cs.origin + x_dir * cs.x_len;
     let y_tip = cs.origin + y_dir * cs.y_len;
 
-    let o = vp.world_to_screen(cs.origin, canvas_rect);
-    let xt = vp.world_to_screen(x_tip, canvas_rect);
-    let yt = vp.world_to_screen(y_tip, canvas_rect);
-    draw_styled_polyline(painter, &[o, xt], &cs.stroke, vp.zoom);
-    draw_styled_polyline(painter, &[o, yt], &cs.stroke, vp.zoom);
+    let (xo, xt_trim) = trim_segment_for_heads(
+        cs.origin,
+        x_tip,
+        ArrowHeadStyle::None,
+        cs.head_style,
+        cs.head_size,
+    );
+    let (yo, yt_trim) = trim_segment_for_heads(
+        cs.origin,
+        y_tip,
+        ArrowHeadStyle::None,
+        cs.head_style,
+        cs.head_size,
+    );
+    draw_styled_polyline(
+        painter,
+        &[
+            vp.world_to_screen(xo, canvas_rect),
+            vp.world_to_screen(xt_trim, canvas_rect),
+        ],
+        &cs.stroke,
+        vp.zoom,
+    );
+    draw_styled_polyline(
+        painter,
+        &[
+            vp.world_to_screen(yo, canvas_rect),
+            vp.world_to_screen(yt_trim, canvas_rect),
+        ],
+        &cs.stroke,
+        vp.zoom,
+    );
 
     draw_arrowhead(
         painter,
@@ -973,6 +1028,51 @@ fn render_coord_system_egui(
         canvas_rect,
     );
 
+    let bg = Some(Color::rgba(255, 255, 255, 200));
+
+    if cs.show_z {
+        let z_dir = coord_z_dir(cs.z_angle_rad);
+        let z_tip = cs.origin + z_dir * cs.z_len;
+        let (zo, zt_trim) = trim_segment_for_heads(
+            cs.origin,
+            z_tip,
+            ArrowHeadStyle::None,
+            cs.head_style,
+            cs.head_size,
+        );
+        draw_styled_polyline(
+            painter,
+            &[
+                vp.world_to_screen(zo, canvas_rect),
+                vp.world_to_screen(zt_trim, canvas_rect),
+            ],
+            &cs.stroke,
+            vp.zoom,
+        );
+        draw_arrowhead(
+            painter,
+            z_tip,
+            z_dir,
+            cs.head_style,
+            cs.head_size,
+            &cs.stroke,
+            vp,
+            canvas_rect,
+        );
+        draw_text_egui(
+            painter,
+            &cs.z_label,
+            z_tip + z_dir * (cs.font_size * 0.8),
+            cs.font_size,
+            cs.stroke.color,
+            bg,
+            2.0,
+            vp,
+            canvas_rect,
+            egui::Align2::CENTER_CENTER,
+        );
+    }
+
     if cs.show_grid_ticks {
         let tick_stroke = StrokeStyle {
             color: cs.stroke.color,
@@ -980,7 +1080,12 @@ fn render_coord_system_egui(
             line_style: LineStyle::Solid,
         };
         let tick_half = (cs.head_size * 0.35).max(3.0);
-        for (axis_dir, perp_dir, len) in [(x_dir, y_dir, cs.x_len), (y_dir, x_dir, cs.y_len)] {
+        let mut axes = vec![(x_dir, y_dir, cs.x_len), (y_dir, x_dir, cs.y_len)];
+        if cs.show_z {
+            let z_dir = coord_z_dir(cs.z_angle_rad);
+            axes.push((z_dir, z_dir.perp(), cs.z_len));
+        }
+        for (axis_dir, perp_dir, len) in axes {
             let mut dist = 20.0_f32;
             while dist < len - 8.0 {
                 let c = cs.origin + axis_dir * dist;
@@ -992,7 +1097,6 @@ fn render_coord_system_egui(
         }
     }
 
-    let bg = Some(Color::rgba(255, 255, 255, 200));
     draw_text_egui(
         painter,
         &cs.x_label,

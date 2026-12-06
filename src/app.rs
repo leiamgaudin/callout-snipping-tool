@@ -229,6 +229,7 @@ impl CalloutApp {
                         height_px: cropped.height,
                         rgba: Arc::new(cropped.rgba),
                         opacity: 1.0,
+                        lock_aspect: true,
                     }),
                 );
                 self.canvas_state.selected_id = Some(id);
@@ -645,9 +646,41 @@ impl CalloutApp {
                     match &mut edited.kind {
                         ElementKind::SnipImage(s) => {
                             ui.label(format!("Source: {}×{} px", s.width_px, s.height_px));
-                            ui.label(format!("Scene Size: {:.0}×{:.0}", s.size.x, s.size.y));
+                            ui.checkbox(&mut s.lock_aspect, "Lock Aspect Ratio");
+                            ui.horizontal(|ui| {
+                                ui.label("W:");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut s.size.x)
+                                            .range(16.0..=10000.0)
+                                            .speed(1.0),
+                                    )
+                                    .changed()
+                                    && s.lock_aspect
+                                    && s.width_px > 0
+                                    && s.height_px > 0
+                                {
+                                    s.size.y = (s.size.x * s.height_px as f32 / s.width_px as f32)
+                                        .max(16.0);
+                                }
+                                ui.label("H:");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut s.size.y)
+                                            .range(16.0..=10000.0)
+                                            .speed(1.0),
+                                    )
+                                    .changed()
+                                    && s.lock_aspect
+                                    && s.width_px > 0
+                                    && s.height_px > 0
+                                {
+                                    s.size.x = (s.size.y * s.width_px as f32 / s.height_px as f32)
+                                        .max(16.0);
+                                }
+                            });
                             ui.add(egui::Slider::new(&mut s.opacity, 0.05..=1.0).text("Opacity"));
-                            if ui.button("Reset 1:1 Size").clicked() {
+                            if ui.button("Reset 1:1").clicked() {
                                 s.size = Vec2::new(s.width_px as f32, s.height_px as f32);
                             }
                         }
@@ -736,6 +769,27 @@ impl CalloutApp {
                                 ui.text_edit_singleline(&mut cs.origin_label);
                             });
                             ui.checkbox(&mut cs.show_grid_ticks, "Show Grid Ticks");
+                            ui.checkbox(&mut cs.show_z, "Show 3rd Axis (Z)");
+                            if cs.show_z {
+                                ui.horizontal(|ui| {
+                                    ui.label("Z Label:");
+                                    ui.text_edit_singleline(&mut cs.z_label);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Z Length:");
+                                    ui.add(egui::DragValue::new(&mut cs.z_len).range(20.0..=2000.0));
+                                });
+                                let mut z_deg = cs.z_angle_rad.to_degrees();
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut z_deg, -180.0..=180.0)
+                                            .text("Z Angle (°)"),
+                                    )
+                                    .changed()
+                                {
+                                    cs.z_angle_rad = z_deg.to_radians();
+                                }
+                            }
                             edit_stroke_style(ui, &mut cs.stroke, "cs_stroke");
                             edit_arrowhead_combo(ui, "Head Style", &mut cs.head_style, "cs_head");
                             ui.add(egui::Slider::new(&mut cs.head_size, 4.0..=28.0).text("Head Size"));
@@ -867,7 +921,7 @@ impl eframe::App for CalloutApp {
                     ctx,
                     &mut self.scene,
                     &mut self.canvas_state,
-                    self.active_tool,
+                    &mut self.active_tool,
                     &self.tool_defaults,
                     |snapshot| Self::push_undo_snapshot(undo_stack, redo_stack, snapshot),
                 );

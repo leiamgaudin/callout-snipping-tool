@@ -279,6 +279,7 @@ pub struct SnipImageElement {
     pub height_px: u32,
     pub rgba: Arc<Vec<u8>>,
     pub opacity: f32,
+    pub lock_aspect: bool,
 }
 
 /// Straight line segment element.
@@ -347,7 +348,7 @@ pub struct DimensionElement {
     pub text_color: Color,
 }
 
-/// Rotatable 2D coordinate system axes element.
+/// Rotatable 2D/3D coordinate system axes element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoordSystemElement {
     pub origin: Vec2,
@@ -362,6 +363,10 @@ pub struct CoordSystemElement {
     pub head_size: f32,
     pub font_size: f32,
     pub show_grid_ticks: bool,
+    pub show_z: bool,
+    pub z_angle_rad: f32,
+    pub z_len: f32,
+    pub z_label: String,
 }
 
 /// Variant payload for any element in the scene graph.
@@ -387,6 +392,9 @@ pub enum HandleId {
     Center,
     RadiusX,
     RadiusY,
+    CornerNW,
+    CornerNE,
+    CornerSW,
     CornerSE,
     P1,
     P2,
@@ -394,6 +402,7 @@ pub enum HandleId {
     Origin,
     AxisX,
     AxisY,
+    AxisZ,
     Rotate,
     Move,
 }
@@ -486,12 +495,13 @@ impl Element {
             }
             ElementKind::Text(t) => min_positive(&[t.font_size * 0.5]),
             ElementKind::Dimension(d) => min_positive(&[d.stroke.width, d.font_size * 0.5]),
-            ElementKind::CoordSystem(cs) => min_positive(&[
-                cs.stroke.width,
-                cs.font_size * 0.5,
-                cs.x_len.abs(),
-                cs.y_len.abs(),
-            ]),
+            ElementKind::CoordSystem(cs) => {
+                let mut features = [cs.stroke.width, cs.font_size * 0.5, cs.x_len.abs(), cs.y_len.abs(), 0.0];
+                if cs.show_z {
+                    features[4] = cs.z_len.abs();
+                }
+                min_positive(&features)
+            }
         }
     }
 
@@ -569,14 +579,24 @@ impl Element {
         match &self.kind {
             ElementKind::SnipImage(s) => vec![
                 Handle {
-                    id: HandleId::Move,
-                    pos: s.pos + s.size * 0.5,
-                    label: "Move",
+                    id: HandleId::CornerNW,
+                    pos: s.pos,
+                    label: "Resize NW",
+                },
+                Handle {
+                    id: HandleId::CornerNE,
+                    pos: Vec2::new(s.pos.x + s.size.x, s.pos.y),
+                    label: "Resize NE",
+                },
+                Handle {
+                    id: HandleId::CornerSW,
+                    pos: Vec2::new(s.pos.x, s.pos.y + s.size.y),
+                    label: "Resize SW",
                 },
                 Handle {
                     id: HandleId::CornerSE,
                     pos: s.pos + s.size,
-                    label: "Resize",
+                    label: "Resize SE",
                 },
             ],
             ElementKind::Line(l) => vec![
@@ -681,7 +701,7 @@ impl Element {
                 let (x_dir, y_dir) = coord_axes_dirs(cs.angle_rad);
                 let rot_dist = (cs.x_len.abs().min(cs.y_len.abs()) * 0.45).max(20.0);
                 let rot_dir = (x_dir + y_dir).normalized();
-                vec![
+                let mut handles = vec![
                     Handle {
                         id: HandleId::Origin,
                         pos: cs.origin,
@@ -702,7 +722,16 @@ impl Element {
                         pos: cs.origin + rot_dir * rot_dist,
                         label: "Rotate",
                     },
-                ]
+                ];
+                if cs.show_z {
+                    let z_dir = coord_z_dir(cs.z_angle_rad);
+                    handles.push(Handle {
+                        id: HandleId::AxisZ,
+                        pos: cs.origin + z_dir * cs.z_len,
+                        label: "Z Axis",
+                    });
+                }
+                handles
             }
         }
     }
@@ -712,11 +741,8 @@ impl Element {
         match &mut self.kind {
             ElementKind::SnipImage(s) => match id {
                 HandleId::Move | HandleId::Center => s.pos = new_pos - s.size * 0.5,
-                HandleId::CornerSE => {
-                    s.size = Vec2::new(
-                        (new_pos.x - s.pos.x).max(4.0),
-                        (new_pos.y - s.pos.y).max(4.0),
-                    );
+                HandleId::CornerNW | HandleId::CornerNE | HandleId::CornerSW | HandleId::CornerSE => {
+                    resize_snip_corner(s, id, new_pos);
                 }
                 _ => {}
             },
@@ -819,10 +845,21 @@ impl Element {
                     let v = new_pos - cs.origin;
                     cs.y_len = v.dot(y_dir).max(8.0);
                 }
+                HandleId::AxisZ => {
+                    let v = new_pos - cs.origin;
+                    let len = v.length();
+                    if len > 1e-3 {
+                        cs.z_angle_rad = v.y.atan2(v.x);
+                        cs.z_len = len.max(20.0);
+                    }
+                }
                 HandleId::Rotate => {
                     let v = new_pos - cs.origin;
                     if v.length() > 1e-3 {
-                        cs.angle_rad = v.y.atan2(v.x) + std::f32::consts::FRAC_PI_4;
+                        let new_angle = v.y.atan2(v.x) + std::f32::consts::FRAC_PI_4;
+                        let delta = new_angle - cs.angle_rad;
+                        cs.angle_rad = new_angle;
+                        cs.z_angle_rad += delta;
                     }
                 }
                 _ => {}
@@ -1241,12 +1278,91 @@ fn hit_test_dimension(d: &DimensionElement, pt: Vec2, tol: f32) -> bool {
     pt.distance(geom.label_anchor) <= tol + d.font_size * 0.75
 }
 
+/// Returns the inward trim distance along a shaft so the stroke stops cleanly at the arrowhead base.
+#[inline]
+pub fn arrowhead_trim(head: ArrowHeadStyle, head_size: f32) -> f32 {
+    if head_size <= 0.0 {
+        return 0.0;
+    }
+    match head {
+        ArrowHeadStyle::None => 0.0,
+        ArrowHeadStyle::TriangleFilled => head_size * 0.85,
+        ArrowHeadStyle::TriangleOpen | ArrowHeadStyle::Vee => head_size * 0.95,
+        ArrowHeadStyle::Dot => head_size * 0.25,
+        ArrowHeadStyle::Bar => 0.0,
+    }
+}
+
+/// Trims a straight segment `(start, end)` inward from each end by the respective arrowhead trim,
+/// preserving full length if the segment is too short.
+#[inline]
+pub fn trim_segment_for_heads(
+    start: Vec2,
+    end: Vec2,
+    start_head: ArrowHeadStyle,
+    end_head: ArrowHeadStyle,
+    head_size: f32,
+) -> (Vec2, Vec2) {
+    let len = start.distance(end);
+    let trim_s = arrowhead_trim(start_head, head_size);
+    let trim_e = arrowhead_trim(end_head, head_size);
+    if len > trim_s + trim_e + 2.0 && len > 1e-6 {
+        let dir = (end - start) / len;
+        (start + dir * trim_s, end - dir * trim_e)
+    } else {
+        (start, end)
+    }
+}
+
+fn resize_snip_corner(s: &mut SnipImageElement, corner: HandleId, new_pos: Vec2) {
+    let (anchor, sx, sy) = match corner {
+        HandleId::CornerSE => (s.pos, 1.0_f32, 1.0_f32),
+        HandleId::CornerNW => (s.pos + s.size, -1.0, -1.0),
+        HandleId::CornerNE => (Vec2::new(s.pos.x, s.pos.y + s.size.y), 1.0, -1.0),
+        HandleId::CornerSW => (Vec2::new(s.pos.x + s.size.x, s.pos.y), -1.0, 1.0),
+        _ => return,
+    };
+
+    let raw_w = ((new_pos.x - anchor.x) * sx).max(16.0);
+    let raw_h = ((new_pos.y - anchor.y) * sy).max(16.0);
+
+    let (w, h) = if s.lock_aspect && s.width_px > 0 && s.height_px > 0 {
+        let aspect = s.width_px as f32 / s.height_px as f32;
+        let (mut w, mut h) = if (raw_w / aspect) >= raw_h {
+            (raw_w, raw_w / aspect)
+        } else {
+            (raw_h * aspect, raw_h)
+        };
+        if w < 16.0 {
+            w = 16.0;
+            h = w / aspect;
+        }
+        if h < 16.0 {
+            h = 16.0;
+            w = h * aspect;
+        }
+        (w, h)
+    } else {
+        (raw_w, raw_h)
+    };
+
+    s.pos.x = if sx > 0.0 { anchor.x } else { anchor.x - w };
+    s.pos.y = if sy > 0.0 { anchor.y } else { anchor.y - h };
+    s.size = Vec2::new(w, h);
+}
+
 /// Returns `(x_dir, y_dir)` unit vectors for a 2D coordinate frame in screen space (Y-up at `angle = 0`).
 #[inline]
 pub fn coord_axes_dirs(angle_rad: f32) -> (Vec2, Vec2) {
     let x_dir = Vec2::new(1.0, 0.0).rotate(angle_rad);
     let y_dir = Vec2::new(0.0, -1.0).rotate(angle_rad);
     (x_dir, y_dir)
+}
+
+/// Returns the unit direction vector for the 3rd (Z) axis of a coordinate system.
+#[inline]
+pub fn coord_z_dir(z_angle_rad: f32) -> Vec2 {
+    Vec2::new(z_angle_rad.cos(), z_angle_rad.sin())
 }
 
 fn coord_system_bounding_box(cs: &CoordSystemElement) -> Rect {
@@ -1256,9 +1372,12 @@ fn coord_system_bounding_box(cs: &CoordSystemElement) -> Rect {
     let pad = (cs.stroke.width * 0.5)
         .max(cs.head_size)
         .max(cs.font_size);
-    Rect::from_points(cs.origin, x_tip)
-        .union(&Rect::from_points(cs.origin, y_tip))
-        .expand(pad)
+    let mut rect = Rect::from_points(cs.origin, x_tip).union(&Rect::from_points(cs.origin, y_tip));
+    if cs.show_z {
+        let z_tip = cs.origin + coord_z_dir(cs.z_angle_rad) * cs.z_len;
+        rect = rect.union(&Rect::from_points(cs.origin, z_tip));
+    }
+    rect.expand(pad)
 }
 
 fn hit_test_coord_system(cs: &CoordSystemElement, pt: Vec2, tol: f32) -> bool {
@@ -1266,9 +1385,19 @@ fn hit_test_coord_system(cs: &CoordSystemElement, pt: Vec2, tol: f32) -> bool {
     let x_tip = cs.origin + x_dir * cs.x_len;
     let y_tip = cs.origin + y_dir * cs.y_len;
     let threshold = tol + cs.stroke.width * 0.5;
-    dist_point_to_segment(pt, cs.origin, x_tip) <= threshold
+    if dist_point_to_segment(pt, cs.origin, x_tip) <= threshold
         || dist_point_to_segment(pt, cs.origin, y_tip) <= threshold
         || pt.distance(cs.origin) <= tol + cs.head_size * 0.5
+    {
+        return true;
+    }
+    if cs.show_z {
+        let z_tip = cs.origin + coord_z_dir(cs.z_angle_rad) * cs.z_len;
+        if dist_point_to_segment(pt, cs.origin, z_tip) <= threshold {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1334,6 +1463,7 @@ mod tests {
                 height_px: 100,
                 rgba: Arc::new(Vec::new()),
                 opacity: 1.0,
+                lock_aspect: true,
             }),
         );
 
@@ -1347,6 +1477,7 @@ mod tests {
                 height_px: 80,
                 rgba: Arc::new(Vec::new()),
                 opacity: 1.0,
+                lock_aspect: true,
             }),
         );
 
@@ -1490,6 +1621,10 @@ mod tests {
                 head_size: 8.0,
                 font_size: 14.0,
                 show_grid_ticks: true,
+                show_z: false,
+                z_angle_rad: 135.0_f32.to_radians(),
+                z_len: 90.0,
+                z_label: "Z".into(),
             }),
         };
         assert_eq!(cs.handles().len(), 4);
@@ -1518,6 +1653,7 @@ mod tests {
                 height_px: 50,
                 rgba: Arc::new(Vec::new()),
                 opacity: 1.0,
+                lock_aspect: true,
             }),
         };
         assert_eq!(snip.min_feature_size(), None);
@@ -1554,5 +1690,117 @@ mod tests {
             }),
         };
         assert_eq!(small_text.min_feature_size(), Some(4.0));
+    }
+
+    #[test]
+    fn snip_four_corner_resizing_respects_aspect_lock_and_free_mode() {
+        let mut snip = Element {
+            id: 10,
+            name: "Snip".into(),
+            visible: true,
+            locked: false,
+            kind: ElementKind::SnipImage(SnipImageElement {
+                pos: Vec2::new(100.0, 100.0),
+                size: Vec2::new(200.0, 100.0),
+                width_px: 200,
+                height_px: 100,
+                rgba: Arc::new(Vec::new()),
+                opacity: 1.0,
+                lock_aspect: true,
+            }),
+        };
+
+        assert_eq!(snip.handles().len(), 4);
+
+        // Resize SE with aspect locked (2:1): anchor stays at (100, 100).
+        snip.move_handle(HandleId::CornerSE, Vec2::new(400.0, 200.0));
+        if let ElementKind::SnipImage(s) = &snip.kind {
+            assert_eq!(s.pos, Vec2::new(100.0, 100.0));
+            assert!((s.size.x - 300.0).abs() < 1e-3);
+            assert!((s.size.y - 150.0).abs() < 1e-3);
+        } else {
+            panic!("expected SnipImage");
+        }
+
+        // Resize NW with aspect locked: anchor stays at SE (400, 250).
+        snip.move_handle(HandleId::CornerNW, Vec2::new(200.0, 150.0));
+        if let ElementKind::SnipImage(s) = &snip.kind {
+            assert!((s.pos.x + s.size.x - 400.0).abs() < 1e-3);
+            assert!((s.pos.y + s.size.y - 250.0).abs() < 1e-3);
+            assert!((s.size.x / s.size.y - 2.0).abs() < 1e-3);
+        } else {
+            panic!("expected SnipImage");
+        }
+
+        // Unlock aspect and resize NE + SW freely, clamping to minimum 16x16.
+        if let ElementKind::SnipImage(s) = &mut snip.kind {
+            s.lock_aspect = false;
+            s.pos = Vec2::new(100.0, 100.0);
+            s.size = Vec2::new(200.0, 100.0);
+        }
+        snip.move_handle(HandleId::CornerNE, Vec2::new(350.0, 50.0));
+        if let ElementKind::SnipImage(s) = &snip.kind {
+            // SW corner (100, 200) stays fixed.
+            assert_eq!(s.pos, Vec2::new(100.0, 50.0));
+            assert_eq!(s.size, Vec2::new(250.0, 150.0));
+        }
+        snip.move_handle(HandleId::CornerSW, Vec2::new(345.0, 55.0));
+        if let ElementKind::SnipImage(s) = &snip.kind {
+            // Clamped to min 16x16 with NE (350, 50) fixed.
+            assert_eq!(s.size, Vec2::new(16.0, 16.0));
+            assert_eq!(s.pos, Vec2::new(334.0, 50.0));
+        }
+    }
+
+    #[test]
+    fn coord_system_third_axis_z_handle_and_triad_rotation() {
+        let z0 = 135.0_f32.to_radians();
+        let mut cs = Element {
+            id: 11,
+            name: "3D Coords".into(),
+            visible: true,
+            locked: false,
+            kind: ElementKind::CoordSystem(CoordSystemElement {
+                origin: Vec2::new(100.0, 100.0),
+                angle_rad: 0.0,
+                x_len: 80.0,
+                y_len: 80.0,
+                x_label: "X".into(),
+                y_label: "Y".into(),
+                origin_label: "O".into(),
+                stroke: StrokeStyle::default(),
+                head_style: ArrowHeadStyle::TriangleFilled,
+                head_size: 10.0,
+                font_size: 14.0,
+                show_grid_ticks: false,
+                show_z: true,
+                z_angle_rad: z0,
+                z_len: 90.0,
+                z_label: "Z".into(),
+            }),
+        };
+
+        let handles = cs.handles();
+        assert_eq!(handles.len(), 5);
+        assert!(handles.iter().any(|h| h.id == HandleId::AxisZ));
+
+        // Drag Z handle straight down by 60 px (clamped >= 20, sets angle to +PI/2).
+        cs.move_handle(HandleId::AxisZ, Vec2::new(100.0, 160.0));
+        if let ElementKind::CoordSystem(c) = &cs.kind {
+            assert!((c.z_len - 60.0).abs() < 1e-3);
+            assert!((c.z_angle_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
+        } else {
+            panic!("expected CoordSystem");
+        }
+
+        // Rotating via HandleId::Rotate rotates both angle_rad and z_angle_rad together.
+        // Placing Rotate handle at (140, 140) sets angle_rad = PI/4 + PI/4 = PI/2.
+        cs.move_handle(HandleId::Rotate, Vec2::new(140.0, 140.0));
+        if let ElementKind::CoordSystem(c) = &cs.kind {
+            assert!((c.angle_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
+            assert!((c.z_angle_rad - std::f32::consts::PI).abs() < 1e-3);
+        } else {
+            panic!("expected CoordSystem");
+        }
     }
 }
