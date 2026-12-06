@@ -125,6 +125,7 @@ pub struct CalloutApp {
     renaming_layer_id: Option<u64>,
     rename_buffer: String,
     snip_mode: SnipMode,
+    snip_saved_pos: Option<egui::Pos2>,
 }
 
 impl Default for CalloutApp {
@@ -140,6 +141,7 @@ impl Default for CalloutApp {
             renaming_layer_id: None,
             rename_buffer: String::new(),
             snip_mode: SnipMode::Idle,
+            snip_saved_pos: None,
         }
     }
 }
@@ -276,9 +278,10 @@ impl CalloutApp {
     }
 
     fn start_snip(&mut self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.snip_saved_pos = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(-32000.0, -32000.0)));
         self.snip_mode = SnipMode::Pending {
-            capture_at: Instant::now() + Duration::from_millis(250),
+            capture_at: Instant::now() + Duration::from_millis(200),
         };
         ctx.request_repaint_after(Duration::from_millis(50));
         self.status_message = "Preparing screen snip...".to_string();
@@ -288,6 +291,9 @@ impl CalloutApp {
         self.snip_mode = SnipMode::Idle;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+        if let Some(pos) = self.snip_saved_pos.take() {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        }
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
@@ -1296,6 +1302,9 @@ impl eframe::App for CalloutApp {
                             drag_start: None,
                             drag_current: None,
                         });
+                        if let Some(pos) = self.snip_saved_pos {
+                            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                        }
                         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
                         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
