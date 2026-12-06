@@ -324,6 +324,17 @@ pub struct EllipseElement {
     pub fill: Option<Color>,
 }
 
+/// Axis-aligned rectangle (optionally rounded) element.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RectElement {
+    pub pos: Vec2,
+    pub size: Vec2,
+    #[serde(default)]
+    pub corner_radius: f32,
+    pub stroke: StrokeStyle,
+    pub fill: Option<Color>,
+}
+
 /// Text annotation element with optional background pill.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextElement {
@@ -380,6 +391,7 @@ pub enum ElementKind {
     Arrow(ArrowElement),
     Curve(CurveElement),
     Ellipse(EllipseElement),
+    Rect(RectElement),
     Text(TextElement),
     Dimension(DimensionElement),
     CoordSystem(CoordSystemElement),
@@ -459,6 +471,9 @@ impl Element {
                 let r = Vec2::new(e.radii.x.abs(), e.radii.y.abs());
                 Rect::from_points(e.center - r, e.center + r).expand(e.stroke.width * 0.5)
             }
+            ElementKind::Rect(r) => {
+                Rect::from_points(r.pos, r.pos + r.size).expand(r.stroke.width * 0.5)
+            }
             ElementKind::Text(t) => text_bounding_box(t),
             ElementKind::Dimension(d) => dimension_bounding_box(d),
             ElementKind::CoordSystem(cs) => coord_system_bounding_box(cs),
@@ -496,6 +511,9 @@ impl Element {
             ElementKind::Ellipse(e) => {
                 min_positive(&[e.stroke.width, e.radii.x.abs(), e.radii.y.abs()])
             }
+            ElementKind::Rect(r) => {
+                min_positive(&[r.stroke.width, r.size.x.abs(), r.size.y.abs()])
+            }
             ElementKind::Text(t) => min_positive(&[t.font_size * 0.5]),
             ElementKind::Dimension(d) => min_positive(&[d.stroke.width, d.font_size * 0.5]),
             ElementKind::CoordSystem(cs) => {
@@ -530,6 +548,7 @@ impl Element {
                 c.end += delta;
             }
             ElementKind::Ellipse(e) => e.center += delta,
+            ElementKind::Rect(r) => r.pos += delta,
             ElementKind::Text(t) => t.pos += delta,
             ElementKind::Dimension(d) => {
                 d.p1 += delta;
@@ -571,6 +590,7 @@ impl Element {
                 }) <= tol + c.stroke.width * 0.5
             }
             ElementKind::Ellipse(e) => hit_test_ellipse(e, pt, tol),
+            ElementKind::Rect(r) => hit_test_rect(r, pt, tol),
             ElementKind::Text(t) => text_bounding_box(t).expand(tol).contains(pt),
             ElementKind::Dimension(d) => hit_test_dimension(d, pt, tol),
             ElementKind::CoordSystem(cs) => hit_test_coord_system(cs, pt, tol),
@@ -580,28 +600,7 @@ impl Element {
     /// Returns the interactive editing handles for this element.
     pub fn handles(&self) -> Vec<Handle> {
         match &self.kind {
-            ElementKind::SnipImage(s) => vec![
-                Handle {
-                    id: HandleId::CornerNW,
-                    pos: s.pos,
-                    label: "Resize NW",
-                },
-                Handle {
-                    id: HandleId::CornerNE,
-                    pos: Vec2::new(s.pos.x + s.size.x, s.pos.y),
-                    label: "Resize NE",
-                },
-                Handle {
-                    id: HandleId::CornerSW,
-                    pos: Vec2::new(s.pos.x, s.pos.y + s.size.y),
-                    label: "Resize SW",
-                },
-                Handle {
-                    id: HandleId::CornerSE,
-                    pos: s.pos + s.size,
-                    label: "Resize SE",
-                },
-            ],
+            ElementKind::SnipImage(s) => four_corner_handles(s.pos, s.size),
             ElementKind::Line(l) => vec![
                 Handle {
                     id: HandleId::Start,
@@ -675,6 +674,7 @@ impl Element {
                     label: "Radius Y",
                 },
             ],
+            ElementKind::Rect(r) => four_corner_handles(r.pos, r.size),
             ElementKind::Text(t) => vec![Handle {
                 id: HandleId::Move,
                 pos: t.pos,
@@ -745,7 +745,12 @@ impl Element {
             ElementKind::SnipImage(s) => match id {
                 HandleId::Move | HandleId::Center => s.pos = new_pos - s.size * 0.5,
                 HandleId::CornerNW | HandleId::CornerNE | HandleId::CornerSW | HandleId::CornerSE => {
-                    resize_snip_corner(s, id, new_pos);
+                    let aspect = if s.lock_aspect && s.width_px > 0 && s.height_px > 0 {
+                        Some(s.width_px as f32 / s.height_px as f32)
+                    } else {
+                        None
+                    };
+                    resize_box_corner(&mut s.pos, &mut s.size, id, new_pos, 16.0, aspect);
                 }
                 _ => {}
             },
@@ -791,6 +796,13 @@ impl Element {
                 HandleId::Center | HandleId::Move => e.center = new_pos,
                 HandleId::RadiusX => e.radii.x = (new_pos.x - e.center.x).abs().max(1.0),
                 HandleId::RadiusY => e.radii.y = (new_pos.y - e.center.y).abs().max(1.0),
+                _ => {}
+            },
+            ElementKind::Rect(r) => match id {
+                HandleId::Move | HandleId::Center => r.pos = new_pos - r.size * 0.5,
+                HandleId::CornerNW | HandleId::CornerNE | HandleId::CornerSW | HandleId::CornerSE => {
+                    resize_box_corner(&mut r.pos, &mut r.size, id, new_pos, 4.0, None);
+                }
                 _ => {}
             },
             ElementKind::Text(t) => {
@@ -1298,6 +1310,22 @@ fn hit_test_ellipse(e: &EllipseElement, pt: Vec2, tol: f32) -> bool {
     dist <= tol + e.stroke.width * 0.5
 }
 
+fn hit_test_rect(r: &RectElement, pt: Vec2, tol: f32) -> bool {
+    let rect = Rect::from_points(r.pos, r.pos + r.size);
+    if r.fill.is_some() && rect.contains(pt) {
+        return true;
+    }
+    let nw = rect.min;
+    let ne = Vec2::new(rect.max.x, rect.min.y);
+    let se = rect.max;
+    let sw = Vec2::new(rect.min.x, rect.max.y);
+    let threshold = tol + r.stroke.width * 0.5;
+    dist_point_to_segment(pt, nw, ne) <= threshold
+        || dist_point_to_segment(pt, ne, se) <= threshold
+        || dist_point_to_segment(pt, se, sw) <= threshold
+        || dist_point_to_segment(pt, sw, nw) <= threshold
+}
+
 fn approx_char_width_factor(ch: char) -> f32 {
     match ch {
         'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.25,
@@ -1466,31 +1494,62 @@ pub fn trim_segment_for_heads(
     }
 }
 
-fn resize_snip_corner(s: &mut SnipImageElement, corner: HandleId, new_pos: Vec2) {
+fn four_corner_handles(pos: Vec2, size: Vec2) -> Vec<Handle> {
+    vec![
+        Handle {
+            id: HandleId::CornerNW,
+            pos,
+            label: "Resize NW",
+        },
+        Handle {
+            id: HandleId::CornerNE,
+            pos: Vec2::new(pos.x + size.x, pos.y),
+            label: "Resize NE",
+        },
+        Handle {
+            id: HandleId::CornerSW,
+            pos: Vec2::new(pos.x, pos.y + size.y),
+            label: "Resize SW",
+        },
+        Handle {
+            id: HandleId::CornerSE,
+            pos: pos + size,
+            label: "Resize SE",
+        },
+    ]
+}
+
+fn resize_box_corner(
+    pos: &mut Vec2,
+    size: &mut Vec2,
+    corner: HandleId,
+    new_pos: Vec2,
+    min_dim: f32,
+    aspect: Option<f32>,
+) {
     let (anchor, sx, sy) = match corner {
-        HandleId::CornerSE => (s.pos, 1.0_f32, 1.0_f32),
-        HandleId::CornerNW => (s.pos + s.size, -1.0, -1.0),
-        HandleId::CornerNE => (Vec2::new(s.pos.x, s.pos.y + s.size.y), 1.0, -1.0),
-        HandleId::CornerSW => (Vec2::new(s.pos.x + s.size.x, s.pos.y), -1.0, 1.0),
+        HandleId::CornerSE => (*pos, 1.0_f32, 1.0_f32),
+        HandleId::CornerNW => (*pos + *size, -1.0, -1.0),
+        HandleId::CornerNE => (Vec2::new(pos.x, pos.y + size.y), 1.0, -1.0),
+        HandleId::CornerSW => (Vec2::new(pos.x + size.x, pos.y), -1.0, 1.0),
         _ => return,
     };
 
-    let raw_w = ((new_pos.x - anchor.x) * sx).max(16.0);
-    let raw_h = ((new_pos.y - anchor.y) * sy).max(16.0);
+    let raw_w = ((new_pos.x - anchor.x) * sx).max(min_dim);
+    let raw_h = ((new_pos.y - anchor.y) * sy).max(min_dim);
 
-    let (w, h) = if s.lock_aspect && s.width_px > 0 && s.height_px > 0 {
-        let aspect = s.width_px as f32 / s.height_px as f32;
+    let (w, h) = if let Some(aspect) = aspect {
         let (mut w, mut h) = if (raw_w / aspect) >= raw_h {
             (raw_w, raw_w / aspect)
         } else {
             (raw_h * aspect, raw_h)
         };
-        if w < 16.0 {
-            w = 16.0;
+        if w < min_dim {
+            w = min_dim;
             h = w / aspect;
         }
-        if h < 16.0 {
-            h = 16.0;
+        if h < min_dim {
+            h = min_dim;
             w = h * aspect;
         }
         (w, h)
@@ -1498,9 +1557,9 @@ fn resize_snip_corner(s: &mut SnipImageElement, corner: HandleId, new_pos: Vec2)
         (raw_w, raw_h)
     };
 
-    s.pos.x = if sx > 0.0 { anchor.x } else { anchor.x - w };
-    s.pos.y = if sy > 0.0 { anchor.y } else { anchor.y - h };
-    s.size = Vec2::new(w, h);
+    pos.x = if sx > 0.0 { anchor.x } else { anchor.x - w };
+    pos.y = if sy > 0.0 { anchor.y } else { anchor.y - h };
+    *size = Vec2::new(w, h);
 }
 
 /// Returns `(x_dir, y_dir)` unit vectors for a 2D coordinate frame in screen space (Y-up at `angle = 0`).
@@ -2009,5 +2068,61 @@ mod tests {
         assert!(scene.layers[0].elements.is_empty());
         assert_eq!(scene.layers[1].elements.len(), 1);
         assert_eq!(scene.layers[1].elements[0].id, el_id);
+    }
+
+    #[test]
+    fn rect_element_hit_test_and_four_corner_resizing() {
+        let mut rect = Element {
+            id: 20,
+            name: "Rect".into(),
+            visible: true,
+            locked: false,
+            kind: ElementKind::Rect(RectElement {
+                pos: Vec2::new(10.0, 20.0),
+                size: Vec2::new(100.0, 60.0),
+                corner_radius: 4.0,
+                stroke: StrokeStyle {
+                    color: Color::RED,
+                    width: 2.0,
+                    line_style: LineStyle::Solid,
+                },
+                fill: None,
+            }),
+        };
+
+        // Outline only: center does NOT hit, edge hits, outside misses.
+        assert!(!rect.hit_test(Vec2::new(60.0, 50.0), 2.0));
+        assert!(rect.hit_test(Vec2::new(10.0, 50.0), 2.0));
+        assert!(rect.hit_test(Vec2::new(60.0, 80.0), 2.0));
+        assert!(!rect.hit_test(Vec2::new(200.0, 200.0), 2.0));
+
+        // Filled: center hits!
+        if let ElementKind::Rect(r) = &mut rect.kind {
+            r.fill = Some(Color::BLUE);
+        }
+        assert!(rect.hit_test(Vec2::new(60.0, 50.0), 2.0));
+
+        // 4 handles and resizing from each corner.
+        assert_eq!(rect.handles().len(), 4);
+        rect.move_handle(HandleId::CornerSE, Vec2::new(130.0, 100.0));
+        if let ElementKind::Rect(r) = &rect.kind {
+            assert_eq!(r.pos, Vec2::new(10.0, 20.0));
+            assert_eq!(r.size, Vec2::new(120.0, 80.0));
+        }
+
+        // Resize NW: SE (130, 100) stays anchored.
+        rect.move_handle(HandleId::CornerNW, Vec2::new(30.0, 40.0));
+        if let ElementKind::Rect(r) = &rect.kind {
+            assert_eq!(r.pos, Vec2::new(30.0, 40.0));
+            assert_eq!(r.size, Vec2::new(100.0, 60.0));
+        }
+
+        // Resize NE and clamp to min 4.0 px when pulled past SW.
+        rect.move_handle(HandleId::CornerNE, Vec2::new(10.0, 120.0));
+        if let ElementKind::Rect(r) = &rect.kind {
+            // SW was (30, 100) -> clamped size (4, 4), pos = (30, 96).
+            assert_eq!(r.size, Vec2::new(4.0, 4.0));
+            assert_eq!(r.pos, Vec2::new(30.0, 96.0));
+        }
     }
 }

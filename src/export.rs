@@ -12,7 +12,7 @@ use tiny_skia::{
 use crate::model::{
     arrowhead_trim, coord_axes_dirs, coord_z_dir, trim_segment_for_heads, ArrowElement,
     ArrowHeadStyle, Color, CoordSystemElement, DimensionElement, DimensionMode, Element,
-    ElementKind, LineStyle, Scene, StrokeStyle, Vec2,
+    ElementKind, LineStyle, RectElement, Scene, StrokeStyle, Vec2,
 };
 
 /// Configuration controlling auto-resolution scaling and output bounds for PNG/clipboard export.
@@ -103,6 +103,11 @@ fn required_element_scale(el: &Element, config: &ExportConfig) -> f32 {
         ElementKind::Ellipse(e) => {
             if e.stroke.width > 0.0 {
                 s = s.max(config.target_min_stroke_px / e.stroke.width);
+            }
+        }
+        ElementKind::Rect(r) => {
+            if r.stroke.width > 0.0 {
+                s = s.max(config.target_min_stroke_px / r.stroke.width);
             }
         }
         ElementKind::Text(t) => {
@@ -249,6 +254,17 @@ fn render_element(
                 }
             }
         }
+        ElementKind::Rect(r) => {
+            if let Some(path) = build_rect_path(r) {
+                if let Some(fill) = r.fill {
+                    let paint = paint_from_color(fill);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, xform, None);
+                }
+                if r.stroke.width > 0.0 {
+                    stroke_path(pixmap, &path, &r.stroke, xform);
+                }
+            }
+        }
         ElementKind::Text(t) => {
             draw_text_box(
                 pixmap,
@@ -271,6 +287,37 @@ fn render_element(
         }
     }
     Ok(())
+}
+
+fn build_rect_path(r: &RectElement) -> Option<SkiaPath> {
+    let w = r.size.x.abs();
+    let h = r.size.y.abs();
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let x0 = r.pos.x;
+    let y0 = r.pos.y;
+    let max_cr = (w.min(h) * 0.5).max(0.0);
+    let cr = r.corner_radius.clamp(0.0, max_cr);
+    if cr <= 0.1 {
+        return SkiaRect::from_xywh(x0, y0, w, h).map(PathBuilder::from_rect);
+    }
+
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    let k = cr * 0.5522848;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0 + cr, y0);
+    pb.line_to(x1 - cr, y0);
+    pb.cubic_to(x1 - cr + k, y0, x1, y0 + cr - k, x1, y0 + cr);
+    pb.line_to(x1, y1 - cr);
+    pb.cubic_to(x1, y1 - cr + k, x1 - cr + k, y1, x1 - cr, y1);
+    pb.line_to(x0 + cr, y1);
+    pb.cubic_to(x0 + cr - k, y1, x0, y1 - cr + k, x0, y1 - cr);
+    pb.line_to(x0, y0 + cr);
+    pb.cubic_to(x0, y0 + cr - k, x0 + cr - k, y0, x0 + cr, y0);
+    pb.close();
+    pb.finish()
 }
 
 fn render_arrow(pixmap: &mut Pixmap, a: &ArrowElement, xform: Transform) {

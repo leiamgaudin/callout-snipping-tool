@@ -472,6 +472,10 @@ impl CalloutApp {
             } else {
                 self.tab_mut().canvas.selected_id = None;
             }
+        } else if !wants_kb
+            && ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::R))
+        {
+            self.active_tool = Tool::Rect;
         }
     }
 
@@ -1072,6 +1076,19 @@ impl CalloutApp {
                                 &mut e.fill,
                                 Color::rgba(37, 99, 235, 64),
                             );
+                        }
+                        ElementKind::Rect(r) => {
+                            edit_optional_color(
+                                ui,
+                                "Fill",
+                                &mut r.fill,
+                                Color::rgba(37, 99, 235, 64),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut r.corner_radius, 0.0..=64.0)
+                                    .text("Corner Radius"),
+                            );
+                            edit_stroke_style(ui, &mut r.stroke, "rect_stroke");
                         }
                         ElementKind::Text(t) => {
                             ui.label("Text:");

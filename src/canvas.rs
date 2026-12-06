@@ -7,8 +7,8 @@ use egui::{Color32, ColorImage, FontId, Pos2, Rounding, Sense, Stroke, TextureHa
 use crate::model::{
     arrowhead_trim, coord_axes_dirs, coord_z_dir, trim_segment_for_heads, ArrowElement,
     ArrowHeadStyle, Color, CoordSystemElement, CurveElement, DimensionElement, DimensionMode,
-    Element, ElementKind, EllipseElement, HandleId, LineElement, LineStyle, Rect, Scene,
-    StrokeStyle, TextElement, Vec2,
+    Element, ElementKind, EllipseElement, HandleId, LineElement, LineStyle, Rect, RectElement,
+    Scene, StrokeStyle, TextElement, Vec2,
 };
 
 /// Active canvas editing/drawing tool.
@@ -20,18 +20,20 @@ pub enum Tool {
     Line,
     Curve,
     Ellipse,
+    Rect,
     Text,
     Dimension,
     CoordSystem,
 }
 
 impl Tool {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Select,
         Self::Arrow,
         Self::Line,
         Self::Curve,
         Self::Ellipse,
+        Self::Rect,
         Self::Text,
         Self::Dimension,
         Self::CoordSystem,
@@ -44,6 +46,7 @@ impl Tool {
             Self::Line => "Line",
             Self::Curve => "Curve",
             Self::Ellipse => "Ellipse",
+            Self::Rect => "Rect",
             Self::Text => "Text",
             Self::Dimension => "Dimension",
             Self::CoordSystem => "Axes",
@@ -581,6 +584,23 @@ fn build_element_from_drag(
                 }),
             )
         }
+        Tool::Rect => {
+            let pos = Vec2::new(start.x.min(end.x), start.y.min(end.y));
+            let size = Vec2::new(
+                (end.x - start.x).abs().max(4.0),
+                (end.y - start.y).abs().max(4.0),
+            );
+            (
+                "Rect",
+                ElementKind::Rect(RectElement {
+                    pos,
+                    size,
+                    corner_radius: 0.0,
+                    stroke: defaults.stroke,
+                    fill: defaults.fill,
+                }),
+            )
+        }
         Tool::Dimension => (
             "Dimension",
             ElementKind::Dimension(DimensionElement {
@@ -728,6 +748,30 @@ fn render_element_egui(
             }
             if e.stroke.width > 0.0 {
                 draw_styled_polyline(painter, &pts, &e.stroke, vp.zoom);
+            }
+        }
+        ElementKind::Rect(r) => {
+            let p0 = vp.world_to_screen(r.pos, canvas_rect);
+            let p1 = vp.world_to_screen(r.pos + r.size, canvas_rect);
+            let screen_rect = egui::Rect::from_min_max(p0, p1);
+            let max_cr = (r.size.x.min(r.size.y) * 0.5).max(0.0);
+            let cr_world = r.corner_radius.clamp(0.0, max_cr);
+            let cr_px = cr_world * vp.zoom;
+            if let Some(fill) = r.fill {
+                painter.rect_filled(screen_rect, Rounding::same(cr_px), to_color32(fill));
+            }
+            if r.stroke.width > 0.0 && r.stroke.color.a > 0 {
+                if r.stroke.line_style == LineStyle::Solid {
+                    let stroke =
+                        Stroke::new((r.stroke.width * vp.zoom).max(1.0), to_color32(r.stroke.color));
+                    painter.rect_stroke(screen_rect, Rounding::same(cr_px), stroke);
+                } else {
+                    let pts: Vec<Pos2> = rounded_rect_world_points(r.pos, r.size, cr_world)
+                        .into_iter()
+                        .map(|w| vp.world_to_screen(w, canvas_rect))
+                        .collect();
+                    draw_styled_polyline(painter, &pts, &r.stroke, vp.zoom);
+                }
             }
         }
         ElementKind::Text(t) => {
@@ -1360,6 +1404,57 @@ pub fn snap_point_to_angle(anchor: Vec2, target: Vec2, step_deg: f32) -> Vec2 {
     anchor + Vec2::new(snapped.cos() * dist, snapped.sin() * dist)
 }
 
+fn snap_point_to_square(anchor: Vec2, target: Vec2, min_side: f32) -> Vec2 {
+    let d = target - anchor;
+    let side = d.x.abs().max(d.y.abs()).max(min_side);
+    let sx = if d.x >= 0.0 { 1.0 } else { -1.0 };
+    let sy = if d.y >= 0.0 { 1.0 } else { -1.0 };
+    anchor + Vec2::new(sx * side, sy * side)
+}
+
+fn rounded_rect_world_points(pos: Vec2, size: Vec2, radius: f32) -> Vec<Vec2> {
+    let x0 = pos.x;
+    let y0 = pos.y;
+    let x1 = pos.x + size.x;
+    let y1 = pos.y + size.y;
+    if radius <= 0.1 {
+        return vec![
+            Vec2::new(x0, y0),
+            Vec2::new(x1, y0),
+            Vec2::new(x1, y1),
+            Vec2::new(x0, y1),
+            Vec2::new(x0, y0),
+        ];
+    }
+    let r = radius.min(size.x * 0.5).min(size.y * 0.5);
+    let corners = [
+        (Vec2::new(x1 - r, y0 + r), -std::f32::consts::FRAC_PI_2, 0.0),
+        (Vec2::new(x1 - r, y1 - r), 0.0, std::f32::consts::FRAC_PI_2),
+        (
+            Vec2::new(x0 + r, y1 - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            Vec2::new(x0 + r, y0 + r),
+            std::f32::consts::PI,
+            std::f32::consts::PI + std::f32::consts::FRAC_PI_2,
+        ),
+    ];
+    let steps = 6usize;
+    let mut pts = Vec::with_capacity(corners.len() * (steps + 1) + 1);
+    for (center, a0, a1) in corners {
+        for i in 0..=steps {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            pts.push(center + Vec2::new(a.cos() * r, a.sin() * r));
+        }
+    }
+    if let Some(&first) = pts.first() {
+        pts.push(first);
+    }
+    pts
+}
+
 fn apply_creation_snap(tool: Tool, start: Vec2, target: Vec2, shift_held: bool) -> Vec2 {
     if !shift_held {
         return target;
@@ -1368,13 +1463,7 @@ fn apply_creation_snap(tool: Tool, start: Vec2, target: Vec2, shift_held: bool) 
         Tool::Line | Tool::Arrow | Tool::Curve | Tool::Dimension | Tool::CoordSystem => {
             snap_point_to_angle(start, target, 15.0)
         }
-        Tool::Ellipse => {
-            let d = target - start;
-            let side = d.x.abs().max(d.y.abs());
-            let sx = if d.x >= 0.0 { 1.0 } else { -1.0 };
-            let sy = if d.y >= 0.0 { 1.0 } else { -1.0 };
-            start + Vec2::new(sx * side, sy * side)
-        }
+        Tool::Ellipse | Tool::Rect => snap_point_to_square(start, target, 0.0),
         Tool::Select | Tool::Text => target,
     }
 }
@@ -1402,6 +1491,17 @@ fn apply_handle_snap(el: &Element, handle_id: HandleId, target: Vec2, shift_held
         ElementKind::CoordSystem(cs) => match handle_id {
             HandleId::AxisX | HandleId::AxisY | HandleId::AxisZ | HandleId::Rotate => {
                 snap_point_to_angle(cs.origin, target, 15.0)
+            }
+            _ => target,
+        },
+        ElementKind::Rect(r) => match handle_id {
+            HandleId::CornerSE => snap_point_to_square(r.pos, target, 4.0),
+            HandleId::CornerNW => snap_point_to_square(r.pos + r.size, target, 4.0),
+            HandleId::CornerNE => {
+                snap_point_to_square(Vec2::new(r.pos.x, r.pos.y + r.size.y), target, 4.0)
+            }
+            HandleId::CornerSW => {
+                snap_point_to_square(Vec2::new(r.pos.x + r.size.x, r.pos.y), target, 4.0)
             }
             _ => target,
         },
